@@ -11,7 +11,7 @@ package-mode = false
 [tool.poetry.dependencies]
 python = "^3.11"
 fastapi = "^0.165.0"
-uvicorn = {extras = ["standard"], version = "^0.54.0"}
+uvicorn = {extras = ["standard"], version = "^0.55.0"}
 langchain = "^1.4.10"
 langchain-core = "^1.8.4"
 langchain_community = "^0.4.2"
@@ -19,7 +19,7 @@ openai = "^3.59.0"
 psycopg = {extras = ["binary","pool"], version = "^3.3.9"}
 sqlalchemy = {extras = ["asyncio"], version = "^2.1.9"}
 geoalchemy2 = "^0.21.0"
-langgraph = "^1.2.22"
+langgraph = "^1.2.25"
 langchain_openai = "^1.8.5"
 langchain-anthropic = "^1.7.12"
 # transitive (langchain-anthropic) - stay on 1.x until 2.x is validated with
@@ -44,11 +44,11 @@ httpx-sse = "^0.4.3"
 pyproj = "^3.7.2"
 passlib = {extras = ["bcrypt"], version = "^1.9"}
 pyjwt = {extras = ["crypto"], version = "^2.10"}
-bcrypt = "^5.0.0"
+bcrypt = "^5.1.0"
 authlib = "^1.9"
 pydantic-settings = "^2.16.3"
-rapidfuzz = "^3.14.3"
-azure-identity = "^1.27.0"
+rapidfuzz = "^3.14.7"
+azure-identity = "^1.27.1"
 
 [tool.poetry.group.dev.dependencies]
 pytest = "*"
