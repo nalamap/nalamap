@@ -5,6 +5,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Query, Request
 from langchain_core.messages import (
     AIMessage,
@@ -18,7 +19,7 @@ from langchain_core.messages import (
 from models.geodata import GeoDataObject, mock_geodata_objects
 from models.messages.chat_messages import NaLaMapRequest, NaLaMapResponse
 from models.settings_model import SettingsSnapshot
-from models.states import DataState, GeoDataAgentState
+from models.states import DataState, GeoDataAgentState, reduce_geodata_results
 from services.agent_budget import (
     GRAPH_RECURSION_LIMIT,
     LIMIT_MESSAGE,
@@ -414,6 +415,20 @@ async def ask_nalamap_orchestrator(request: NaLaMapRequest):
     return response
 
 
+def _chat_results(output, request, budget):
+    results = output.get("geodata_results", [])
+    if not budget.stopped:
+        return results
+
+    # Intermediate steps use add_to_results=False. Only promote new work,
+    # excluding history supplied by the client and deduplicating final results.
+    prior = {(g.id, g.data_source_id) for g in request.geodata_last_results or []}
+    partial = [
+        g for g in output.get("geodata_last_results") or [] if (g.id, g.data_source_id) not in prior
+    ]
+    return reduce_geodata_results(results, partial)
+
+
 @router.post("/chat", tags=["nalamap"], response_model=NaLaMapResponse)
 async def ask_nalamap_agent(request: NaLaMapRequest, raw_request: Request):
     """Ask a question to the NaLaMap Single Agent, which uses tools to respond
@@ -442,8 +457,10 @@ async def ask_nalamap_agent(request: NaLaMapRequest, raw_request: Request):
         # Start timing agent execution
         metrics.start_timer("agent_execution")
 
+        budget = AgentBudget()
         executor_result: GeoDataAgentState = single_agent.invoke(
             state,
+            context=budget,
             debug=debug_enabled,
             config={"callbacks": [perf_callback], "recursion_limit": GRAPH_RECURSION_LIMIT},
         )
@@ -453,7 +470,7 @@ async def ask_nalamap_agent(request: NaLaMapRequest, raw_request: Request):
 
         result_messages: List[BaseMessage] = executor_result.get("messages", [])
         results_title: Optional[str] = executor_result.get("results_title", "")
-        geodata_results: List[GeoDataObject] = executor_result.get("geodata_results", [])
+        geodata_results: List[GeoDataObject] = _chat_results(executor_result, request, budget)
         geodata_layers: List[GeoDataObject] = executor_result.get("geodata_layers", [])
 
         result_options: Dict[str, Any] = executor_result.get("options", {})
@@ -575,6 +592,9 @@ async def ask_nalamap_agent(request: NaLaMapRequest, raw_request: Request):
     return response
 
 
+SSE_KEEPALIVE_INTERVAL = 30
+
+
 @router.post("/chat/stream", tags=["nalamap"])
 async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request):
     """
@@ -603,11 +623,10 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
         extract_token_usage_from_messages,
     )
 
-    # Keepalive interval for SSE (seconds) - prevents proxy idle timeouts
-    SSE_KEEPALIVE_INTERVAL = 30
-
     async def event_generator():
         """Generate SSE events from agent execution."""
+        pending = None
+        aiter = None
         stream_id = "unknown"  # Initialize at function scope
         try:
             # Initialize performance tracking
@@ -654,18 +673,12 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                 ).__aiter__()
 
                 while True:  # Inner loop: event processing
-                    try:
-                        event = await asyncio.wait_for(
-                            aiter.__anext__(), timeout=SSE_KEEPALIVE_INTERVAL
-                        )
-                    except StopAsyncIteration:
-                        break
-                    except asyncio.TimeoutError:
-                        # Emit SSE comment as keepalive to prevent proxy idle timeout
-                        yield ": keepalive\n\n"
-                        continue
+                    # A quiet tool must survive any number of keepalives. Only a
+                    # completed read can raise a real tool or provider timeout.
+                    if pending is None:
+                        pending = asyncio.ensure_future(anext(aiter, None))
+                    ready, _ = await asyncio.wait({pending}, timeout=SSE_KEEPALIVE_INTERVAL)
 
-                    # Check for cancellation before processing each event
                     if await is_cancelled(stream_id):
                         logger.warning(
                             f"🛑 Cancellation detected for stream: {stream_id} at event loop"
@@ -675,6 +688,15 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                         yield "event: done\n"
                         yield f"data: {json.dumps({'status': 'cancelled'})}\n\n"
                         return
+
+                    if not ready:
+                        yield ": keepalive\n\n"
+                        continue
+
+                    read, pending = pending, None
+                    event = read.result()
+                    if event is None:
+                        break
 
                     event_type = event.get("event")
                     event_name = event.get("name", "")
@@ -797,6 +819,8 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                         if event_name in ["LangGraph", "GeoAgent"]:
                             final_agent_output = event_data.get("output", {})
 
+                if not final_agent_output:
+                    raise RuntimeError("The agent stream ended without a result.")
                 if budget.stopped:
                     break
 
@@ -863,7 +887,7 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
             if final_agent_output:
                 result_messages = final_agent_output.get("messages", [])
                 results_title = final_agent_output.get("results_title", "")
-                geodata_results = final_agent_output.get("geodata_results", [])
+                geodata_results = _chat_results(final_agent_output, request, budget)
                 geodata_layers = final_agent_output.get("geodata_layers", [])
 
                 # Collect metrics
@@ -967,8 +991,16 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
             yield f"data: {json.dumps({'status': 'error'})}\n\n"
 
         finally:
-            # Always clear cancellation flag when stream ends (use stream_id)
-            await clear_cancellation(stream_id)
+            # A disconnect can cancel the response while an event read is pending.
+            with CancelScope(shield=True):
+                try:
+                    if pending is not None:
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+                    if aiter is not None:
+                        await aiter.aclose()
+                finally:
+                    await clear_cancellation(stream_id)
 
     return StreamingResponse(
         event_generator(),

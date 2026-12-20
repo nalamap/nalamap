@@ -1,7 +1,8 @@
 """Offline endpoint regressions for #334."""
 
+import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from langchain_core.language_models import BaseChatModel
@@ -147,3 +148,114 @@ async def test_stream_cancel_and_retry(async_client, model):
     assert model.calls == 1
     assert '"status": "complete"' in retry.text
     assert "Finished" in retry.text
+
+
+@pytest.fixture
+def stream_agent(monkeypatch, model):
+    agent = Mock()
+    monkeypatch.setattr(
+        "services.single_agent.create_geo_agent", AsyncMock(return_value=(agent, model))
+    )
+    monkeypatch.setattr("api.nalamap.SSE_KEEPALIVE_INTERVAL", 0.005)
+    return agent
+
+
+def end_event(**output):
+    return {
+        "event": "on_chain_end",
+        "name": "GeoAgent",
+        "data": {"output": {"messages": [AIMessage(content="Finished")], **output}},
+    }
+
+
+@pytest.mark.asyncio
+async def test_slow_stream_survives_keepalives(async_client, stream_agent):
+    async def events(*args, **kwargs):
+        yield {"event": "on_tool_start", "name": "slow", "data": {}}
+        await asyncio.sleep(0.04)
+        yield end_event()
+
+    stream_agent.astream_events = events
+    response = await async_client.post("/api/chat/stream", json=payload())
+    assert response.text.count(": keepalive") >= 2
+    assert "event: result" in response.text
+    assert "Finished" in response.text
+    assert '"status": "complete"' in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_stream_failure_never_reports_success(async_client, stream_agent, timeout):
+    async def events(*args, **kwargs):
+        yield {"event": "on_tool_start", "name": "slow", "data": {}}
+        if timeout:
+            raise TimeoutError("tool timed out")
+
+    stream_agent.astream_events = events
+    response = await async_client.post("/api/chat/stream", json=payload())
+    assert "event: error" in response.text
+    assert '"status": "error"' in response.text
+    assert '"status": "complete"' not in response.text
+    if timeout:
+        assert "tool timed out" in response.text
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_keepalive_closes_read(async_client, stream_agent):
+    closed = asyncio.Event()
+
+    async def events(*args, **kwargs):
+        from api.nalamap import cancel_chat_request
+
+        try:
+            await cancel_chat_request("loop-test")
+            await asyncio.sleep(1)
+            pytest.fail("Pending read survived cancellation")
+            yield end_event()
+        finally:
+            closed.set()
+
+    stream_agent.astream_events = events
+    response = await async_client.post("/api/chat/stream", json=payload())
+    assert closed.is_set()
+    assert '"status": "cancelled"' in response.text
+    assert "event: result" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [True, False])
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_intermediate_results(
+    async_client,
+    stream_agent,
+    sample_river_layer,
+    sample_building_layer,
+    sample_park_layer,
+    stopped,
+    streaming,
+):
+    def invoke(*args, context, **kwargs):
+        context.stopped = stopped
+        return dict(
+            messages=[AIMessage(content="Finished")],
+            geodata_results=[sample_river_layer],
+            geodata_last_results=[sample_park_layer, sample_river_layer, sample_building_layer],
+        )
+
+    async def events(*args, **kwargs):
+        yield end_event(**invoke(*args, **kwargs))
+
+    stream_agent.astream_events = events
+    stream_agent.invoke = invoke
+    body = payload()
+    body["geodata_last_results"] = [sample_park_layer.model_dump(mode="json")]
+    if streaming:
+        response = await async_client.post("/api/chat/stream", json=body)
+        result = json.loads(response.text.split("event: result\ndata: ")[1].splitlines()[0])
+    else:
+        response = await async_client.post("/api/chat", json=body)
+        result = response.json()
+    expected = [sample_river_layer.id]
+    if stopped:
+        expected.append(sample_building_layer.id)
+    assert [obj["id"] for obj in result["geodata_results"]] == expected

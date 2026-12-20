@@ -19,7 +19,7 @@ LIMIT_MESSAGE = (
 
 @dataclass
 class AgentBudget:
-    """Shared only by invocations of a single streaming request."""
+    """Shared only by invocations of a single chat request."""
 
     calls: int = 0
     stopped: bool = False
