@@ -10,6 +10,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from models.settings_model import ModelSettings, ToolConfig
 from models.states import GeoDataAgentState, get_minimal_debug_state
+from services.agent_budget import AgentBudget, AgentCallLimit
 from services.ai.llm_config import get_llm
 from services.conversation_manager import ConversationManager
 from services.default_agent_settings import (
@@ -475,9 +476,9 @@ async def create_geo_agent(
         tools=tools,
         model=llm,
         system_prompt=system_prompt,
-        middleware=[_ParallelToolCallsMiddleware(parallel_tool_calls)],
+        middleware=[_ParallelToolCallsMiddleware(parallel_tool_calls), AgentCallLimit()],
         debug=debug_enabled,
-        # context_schema=GeoData,
+        context_schema=AgentBudget,
         # response_format=GeoData
     )
     return agent, llm
