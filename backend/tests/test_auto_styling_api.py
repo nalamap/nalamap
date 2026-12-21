@@ -170,3 +170,30 @@ def test_auto_style_layers_reports_a_failed_tool_call(
         assert [item["style"] for item in data["styled_layers"]] == [
             item["style"] for item in layers
         ]
+
+
+def test_auto_style_layers_tells_same_id_layers_apart_by_data_source(
+    auto_styling_client, monkeypatch
+):
+    """Layers are keyed by id and data source, so styling one of two layers that share an
+    id doesn't count for the other."""
+    failed = ToolMessage(content="Error: style_map_layers failed", tool_call_id="1", status="error")
+
+    class DummyAgent:
+        def invoke(self, state, debug=False):
+            layers = []
+            for layer in state["geodata_layers"]:
+                data = layer.model_dump()
+                if layer.data_source_id == "source-2":
+                    data["style"].update(stroke_color="#123456", fill_color="#654321")
+                layers.append(type(layer)(**data))
+            return {"geodata_layers": layers, "messages": [failed]}
+
+    async def _fake_create():
+        return DummyAgent(), None
+
+    monkeypatch.setattr(auto_styling, "create_geo_agent", _fake_create)
+    layers = [make_layer_payload(), make_layer_payload(data_source_id="source-2")]
+    data = auto_styling_client.post("/auto-style", json={"layers": layers}).json()
+
+    assert data["success"] is False

@@ -586,15 +586,26 @@ def test_tool_error_text_is_short_and_drops_query_strings():
     assert long.startswith("ValueError: ") and long.endswith("…")
     assert len(long) == len("ValueError: ") + ERROR_DETAIL_LIMIT
 
+    secrets = ["hunter2", "sk-live", "abc123", "abcdef0123", "zzz9", "s3cr3t", "sigval"]
     for secret_text, kept in [
         ("could not connect to postgresql://geo:hunter2@db:5432/gis", "postgresql://…@db"),
-        ("401 for header Authorization: Bearer sk-live-abcdefgh123", "Bearer …"),
+        ("401 for header Authorization: Bearer sk-live-abcdefgh123", "Authorization: "),
         ("upstream said api_key=abc123 is invalid", "api_key=…"),
         ("request failed: token: abcdef0123", "token: …"),
+        ('400 for body {"api_key": "sk-live-1", "q": "x"}', '"api_key": …'),
+        ("headers={'x-api-key': 'abc123', 'accept': 'json'}", "'x-api-key': …"),
+        ("'password': 'hunter2 with spaces' rejected", "'password': …"),
+        ('{"access_token":"abc123"}', '"access_token":…'),
+        ("client_secret=s3cr3t refresh_token=zzz9 failed", "client_secret=… refresh_token=…"),
+        ("Authorization: sk-live-0123 was refused", "Authorization: …"),
+        ("Cookie: session=abc123; theme=dark", "Cookie: …"),
+        ("signed with X-Amz-Signature=sigval", "X-Amz-Signature=…"),
+        ("api_key = 'abc123 def' unknown", "api_key = …"),
+        ("got 401 with Basic s3cr3t", "Basic …"),
     ]:
         text = tool_error_text(RuntimeError(secret_text))
-        assert kept in text
-        assert not any(s in text for s in ["hunter2", "sk-live", "abc123", "abcdef0123"])
+        assert kept in text, text
+        assert not any(s in text for s in secrets), text
     # A bare question mark is ordinary text, not a query string.
     assert tool_error_text(RuntimeError("Is /data/x ready? no")) == (
         "RuntimeError: Is /data/x ready? no"
@@ -613,6 +624,7 @@ def test_tool_error_text_survives_hostile_exceptions():
     assert tool_error_text(Unprintable()) == "Unprintable"
     started = time.perf_counter()
     tool_error_text(RuntimeError("/a" * 500_000))  # slashes without spaces: worst case
+    tool_error_text(RuntimeError("a-" * 500_000))  # one long run of names to try
     assert time.perf_counter() - started < 1
 
 

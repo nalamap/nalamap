@@ -116,8 +116,17 @@ async def auto_style_layers(request: AutoStyleRequest):
             if isinstance(m, ToolMessage) and m.status == "error"
         ]
         if failures:
-            styled_ids = {layer.id for layer in updated_layers if not _needs_styling(layer)}
-            unstyled = [layer for layer in layers_needing_styling if layer.id not in styled_ids]
+            # Layers are keyed by id and data source, as the state reducer keys them.
+            styled = {
+                (layer.id, layer.data_source_id)
+                for layer in updated_layers
+                if not _needs_styling(layer)
+            }
+            unstyled = [
+                layer
+                for layer in layers_needing_styling
+                if (layer.id, layer.data_source_id) not in styled
+            ]
             if unstyled:
                 logger.warning(
                     "Automatic styling left %d layer(s) unstyled after a failed tool call: %s",

@@ -22,14 +22,22 @@ ERROR_DETAIL_LIMIT = 300
 UI_ERROR_DETAIL_LIMIT = 120
 # Only this much of an exception's text is redacted and kept; it also bounds regex cost.
 _SCAN_LIMIT = 4 * ERROR_DETAIL_LIMIT
+# Names whose value is a credential, with any prefix: api_key, x-api-key, client_secret,
+# refresh_token, X-Amz-Signature, Authorization and Cookie headers.
+_SECRET_NAME = (
+    r"[\w-]{0,32}(?:key|token|secret|password|passwd|pwd|signature|credentials?|cookie"
+    r"|authorization)"
+)
 # Credentials and query strings (which can carry API keys or user input) are dropped.
 _REDACTIONS = [
     (re.compile(r"(\b[a-z][a-z0-9+.-]*://)[^\s/@'\"]+@", re.I), r"\1…@"),
-    (re.compile(r"\b(bearer|basic|token)(\s+)[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1\2…"),
+    (re.compile(r"\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]+", re.I), r"\1\2…"),
+    (re.compile(r"\b(token)(\s+)[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1\2…"),
     (
+        # name=value, name: value, "name": "value" and 'name': 'a quoted value'
         re.compile(
-            r"\b(api[_-]?key|apikey|key|token|access[_-]?token|secret|password|passwd|pwd)"
-            r"(\s*[=:]\s*)[^\s&'\",;)]+",
+            r"\b(" + _SECRET_NAME + r")(['\"]?\s*[=:]\s*)"
+            r"(?:\"[^\"]*\"?|'[^']*'?|[^\s&'\",;)}\]]+)",
             re.I,
         ),
         r"\1\2…",
