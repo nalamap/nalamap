@@ -11,6 +11,7 @@ from langgraph.graph.state import CompiledStateGraph
 from models.settings_model import ModelSettings, ToolConfig
 from models.states import GeoDataAgentState, get_minimal_debug_state
 from services.agent_budget import AgentBudget, AgentCallLimit
+from services.agent_errors import ToolErrorMiddleware, session_id_of
 from services.ai.llm_config import get_llm
 from services.conversation_manager import ConversationManager
 from services.default_agent_settings import (
@@ -113,15 +114,10 @@ class _EmptyReplyMiddleware(AgentMiddleware):
             return None
         metadata = dict(reply.response_metadata or {})
         refusal = self._refusal(reply)
-        options = state.get("options")
-        if isinstance(options, dict):
-            session_id = options.get("session_id")
-        else:
-            session_id = getattr(options, "session_id", None)
         logger.warning(
             "Model returned %s (session: %s, model: %s, finish reason: %s); sending %s",
             "a refusal without text content" if refusal else "an empty reply",
-            session_id,
+            session_id_of(state),
             metadata.get("model_name") or metadata.get("model"),
             metadata.get("finish_reason") or metadata.get("stop_reason"),
             "the refusal text" if refusal else "a fallback message",
@@ -542,6 +538,7 @@ async def create_geo_agent(
             _ParallelToolCallsMiddleware(parallel_tool_calls),
             AgentCallLimit(),
             _EmptyReplyMiddleware(),
+            ToolErrorMiddleware(),
         ],
         debug=debug_enabled,
         context_schema=AgentBudget,

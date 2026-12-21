@@ -284,6 +284,58 @@ test.describe("Streaming Chat Interface", () => {
     await expect(page.getByText("An error occurred")).toBeVisible({ timeout: 5000 });
   });
 
+  test("should mark a tool as failed when tool_end carries an error", async ({ page }) => {
+    // The backend sends this when a tool raises; the agent continues with the error result.
+    await mockSSEStream(page, [
+      {
+        event: "tool_start",
+        data: { tool: "geocode_using_nominatim_to_geostate", input: { query: "Berlin" } },
+      },
+      {
+        event: "tool_end",
+        data: {
+          tool: "geocode_using_nominatim_to_geostate",
+          error: "ConnectionError: Max retries exceeded",
+          output_preview: "ConnectionError: Max retries exceeded",
+          is_state_update: false,
+          output_type: "error",
+        },
+      },
+      { event: "llm_token", data: { token: "Nominatim is unreachable" } },
+      { event: "llm_token", data: { token: " right now." } },
+      { event: "llm_token", data: { token: " Trying Overpass instead." } },
+      {
+        event: "result",
+        data: {
+          messages: [
+            { type: "human", content: "Find Berlin" },
+            { type: "ai", content: "Nominatim is unreachable right now." },
+          ],
+          geodata_results: [],
+          geodata_layers: [],
+          metrics: {},
+        },
+      },
+      { event: "done", data: { status: "complete" } },
+    ]);
+    await page.goto("/map");
+
+    const input = page.getByPlaceholder("Ask about maps, search for data, or request analysis...");
+    await input.fill("Find Berlin");
+    await input.press("Enter");
+
+    const tool = page.locator(".tool-progress-item").first();
+    await expect(tool.locator(".tool-error")).toBeVisible({ timeout: 5000 });
+    await expect(tool.locator(".tool-progress-error")).toHaveText(
+      "ConnectionError: Max retries exceeded",
+    );
+    await expect(tool.locator(".tool-check")).toHaveCount(0);
+
+    await expect(page.getByText("Nominatim is unreachable right now.")).toBeVisible({
+      timeout: 5000,
+    });
+  });
+
   test("should clear streaming state after completion", async ({ page }) => {
     await mockSSEStream(page, [
       {

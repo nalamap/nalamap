@@ -423,10 +423,11 @@ export function useNaLaMapAgent(apiUrl: string) {
                   is_state_update: data.is_state_update,
                   output_type: data.output_type,
                 });
+                // A failed call carries `error`; the agent continues with the error result.
                 chatInterfaceStore.updateToolStatus(
-                  data.tool, 
-                  "complete",
-                  undefined, // no error
+                  data.tool,
+                  data.error ? "error" : "complete",
+                  data.error || undefined,
                   data.output, // full output
                   data.output_preview, // preview
                   data.is_state_update, // state update flag

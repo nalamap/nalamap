@@ -26,6 +26,7 @@ from services.agent_budget import (
     MAX_MODEL_CALLS,
     AgentBudget,
 )
+from services.agent_errors import UI_ERROR_DETAIL_LIMIT, tool_error_text
 
 # Lazy imports for heavy modules (loaded only when chat endpoint is called)
 # from services.multi_agent_orch import multi_agent_executor
@@ -806,6 +807,25 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                         yield "event: tool_end\n"
                         data = json.dumps(output_data)
                         yield f"data: {data}\n\n"
+
+                    elif event_type == "on_tool_error":
+                        # ToolErrorMiddleware hands the error to the model; here the
+                        # client marks the call failed instead of leaving it running.
+                        run_id = event.get("run_id")
+                        matched_step = None
+                        if execution_plan and run_id:
+                            matched_step = tool_step_map.pop(run_id, None)
+                        error_text = tool_error_text(event_data.get("error"), UI_ERROR_DETAIL_LIMIT)
+                        yield "event: tool_end\n"
+                        error_data = {
+                            "tool": event_name,
+                            "error": error_text,
+                            "output_preview": error_text,
+                            "is_state_update": False,
+                            "output_type": "error",
+                            "plan_step": matched_step,
+                        }
+                        yield f"data: {json.dumps(error_data)}\n\n"
 
                     # Handle LLM streaming tokens
                     elif event_type == "on_chat_model_stream":
