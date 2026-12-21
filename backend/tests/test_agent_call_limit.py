@@ -1,0 +1,445 @@
+"""Offline endpoint regressions for #334 (model-call limit) and #344 (empty replies)."""
+
+import asyncio
+import json
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, AIMessageChunk
+from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+
+from models.states import ExecutionPlan, PlanStep
+
+
+class LoopModel(BaseChatModel):
+    calls: int = 0
+    tool: str = "metadata_search"
+    finish_on: int = 26  # Fail safely if the limit disappears.
+    fanout: int = 1
+
+    @property
+    def _llm_type(self):
+        return "offline-loop"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _reply(self):
+        self.calls += 1
+        if self.calls == self.finish_on or self.calls > 25:
+            return AIMessage(content="Finished")
+        return AIMessage(
+            content="",
+            tool_calls=[
+                {"name": self.tool, "args": {"query": "rivers"}, "id": f"{self.calls}-{i}"}
+                for i in range(self.fanout)
+            ],
+        )
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        return ChatResult(generations=[ChatGeneration(message=self._reply())])
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        reply = self._reply()
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(content=reply.content, tool_calls=reply.tool_calls)
+        )
+
+
+@pytest.fixture
+def model(monkeypatch):
+    fake = LoopModel()
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.setattr("services.ai.openai.ChatOpenAI", lambda **kwargs: fake)
+    return fake
+
+
+def sse_events(text):
+    return [
+        (event.splitlines()[0][7:], json.loads(event.splitlines()[1][6:]))
+        for event in text.split("\n\n")
+        if event.startswith("event: ")
+    ]
+
+
+def payload(planning=False):
+    return {
+        "query": "Find rivers",
+        "messages": [],
+        "geodata_layers": [],
+        "geodata_last_results": [],
+        "options": {
+            "session_id": "loop-test",
+            "geoserver_backends": [],
+            "tools": [],
+            "model_settings": {
+                "model_provider": "openai",
+                "model_name": "gpt-4o-mini",
+                "max_tokens": 1000,
+                "enable_dynamic_tools": False,
+                "enable_planning": planning,
+                "enable_parallel_tools": True,
+            },
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["metadata_search", "missing_tool"])
+async def test_chat_limit(async_client, model, tool):
+    model.tool = tool
+    response = await async_client.post("/api/chat", json=payload())
+    assert response.status_code == 200
+    assert model.calls == 25
+    assert "limit" in response.json()["messages"][-1]["content"]
+
+
+@pytest.mark.asyncio
+async def test_final_answer_at_limit_and_fresh_request(async_client, model):
+    model.finish_on = 25
+    for _ in range(2):
+        model.calls = 0
+        response = await async_client.post("/api/chat", json=payload())
+        assert model.calls == 25
+        assert response.json()["messages"][-1]["content"] == "Finished"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish_on", [None, 2, 25])
+async def test_stream_budget(async_client, model, monkeypatch, finish_on):
+    planning = finish_on is not None
+    if planning:
+        plan = ExecutionPlan(
+            goal="Find and style rivers",
+            steps=[
+                PlanStep(step_number=i, title=title, description=title, tool_hint=title)
+                for i, title in enumerate(["metadata_search", "style_map_layers"], 1)
+            ],
+        )
+        monkeypatch.setattr("services.planner.create_execution_plan", AsyncMock(return_value=plan))
+        model.finish_on = finish_on
+    else:
+        model.fanout = 2
+
+    response = await async_client.post("/api/chat/stream", json=payload(planning))
+    events = sse_events(response.text)
+    assert model.calls == 25
+    assert events[-1] == ("done", {"status": "model_call_limit"})
+    assert events[-2][0] == "result"
+    assert "limit" in events[-2][1]["messages"][-1]["content"]
+    if planning:
+        updates = [data for name, data in events if name == "plan_step_update"]
+        # On continuation the planner assigns the next tool to step two.
+        expected = "error" if finish_on == 2 else "skipped"
+        assert updates[-1] == {"step_number": 2, "status": expected}
+        assert not any(u["step_number"] == 2 and u["status"] == "complete" for u in updates)
+    else:
+        assert sum(name == "tool_start" for name, _ in events) == 50
+
+
+@pytest.mark.asyncio
+async def test_stream_cancel_and_retry(async_client, model):
+    model.finish_on = 1
+    await async_client.post("/api/chat/cancel", params={"session_id": "loop-test"})
+    cancelled = await async_client.post("/api/chat/stream", json=payload())
+    assert "event: cancelled" in cancelled.text
+    assert '"status": "cancelled"' in cancelled.text
+    assert "model_call_limit" not in cancelled.text
+
+    model.calls = 0
+    retry = await async_client.post("/api/chat/stream", json=payload())
+    assert model.calls == 1
+    assert '"status": "complete"' in retry.text
+    assert "Finished" in retry.text
+
+
+@pytest.fixture
+def stream_agent(monkeypatch, model):
+    agent = Mock()
+    monkeypatch.setattr(
+        "services.single_agent.create_geo_agent", AsyncMock(return_value=(agent, model))
+    )
+    monkeypatch.setattr("api.nalamap.SSE_KEEPALIVE_INTERVAL", 0.005)
+    return agent
+
+
+def end_event(**output):
+    return {
+        "event": "on_chain_end",
+        "name": "GeoAgent",
+        "data": {"output": {"messages": [AIMessage(content="Finished")], **output}},
+    }
+
+
+@pytest.mark.asyncio
+async def test_slow_stream_survives_keepalives(async_client, stream_agent):
+    async def events(*args, **kwargs):
+        yield {"event": "on_tool_start", "name": "slow", "data": {}}
+        await asyncio.sleep(0.04)
+        yield end_event()
+
+    stream_agent.astream_events = events
+    response = await async_client.post("/api/chat/stream", json=payload())
+    assert response.text.count(": keepalive") >= 2
+    assert "event: result" in response.text
+    assert "Finished" in response.text
+    assert '"status": "complete"' in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_stream_failure_never_reports_success(async_client, stream_agent, timeout):
+    async def events(*args, **kwargs):
+        yield {"event": "on_tool_start", "name": "slow", "data": {}}
+        if timeout:
+            raise TimeoutError("tool timed out")
+
+    stream_agent.astream_events = events
+    response = await async_client.post("/api/chat/stream", json=payload())
+    assert "event: error" in response.text
+    assert '"status": "error"' in response.text
+    assert '"status": "complete"' not in response.text
+    if timeout:
+        assert "tool timed out" in response.text
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_keepalive_closes_read(async_client, stream_agent):
+    closed = asyncio.Event()
+
+    async def events(*args, **kwargs):
+        from api.nalamap import cancel_chat_request
+
+        try:
+            await cancel_chat_request("loop-test")
+            await asyncio.sleep(1)
+            pytest.fail("Pending read survived cancellation")
+            yield end_event()
+        finally:
+            closed.set()
+
+    stream_agent.astream_events = events
+    response = await async_client.post("/api/chat/stream", json=payload())
+    assert closed.is_set()
+    assert '"status": "cancelled"' in response.text
+    assert "event: result" not in response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [True, False])
+@pytest.mark.parametrize("streaming", [True, False])
+async def test_intermediate_results(
+    async_client,
+    stream_agent,
+    sample_river_layer,
+    sample_building_layer,
+    sample_park_layer,
+    stopped,
+    streaming,
+):
+    def invoke(*args, context, **kwargs):
+        context.stopped = stopped
+        return dict(
+            messages=[AIMessage(content="Finished")],
+            geodata_results=[sample_river_layer],
+            geodata_last_results=[sample_park_layer, sample_river_layer, sample_building_layer],
+        )
+
+    async def events(*args, **kwargs):
+        yield end_event(**invoke(*args, **kwargs))
+
+    stream_agent.astream_events = events
+    stream_agent.invoke = invoke
+    body = payload()
+    body["geodata_last_results"] = [sample_park_layer.model_dump(mode="json")]
+    if streaming:
+        response = await async_client.post("/api/chat/stream", json=body)
+        result = json.loads(response.text.split("event: result\ndata: ")[1].splitlines()[0])
+    else:
+        response = await async_client.post("/api/chat", json=body)
+        result = response.json()
+    expected = [sample_river_layer.id]
+    if stopped:
+        expected.append(sample_building_layer.id)
+    assert [obj["id"] for obj in result["geodata_results"]] == expected
+
+
+class ScriptedModel(BaseChatModel):
+    """Replies from a script, then "Finished"; records every model input."""
+
+    replies: list = []
+    inputs: list = []
+
+    @property
+    def _llm_type(self):
+        return "offline-scripted"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _reply(self, messages):
+        self.inputs.append(list(messages))
+        return AIMessage(**(self.replies.pop(0) if self.replies else {"content": "Finished"}))
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        return ChatResult(generations=[ChatGeneration(message=self._reply(messages))])
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        reply = self._reply(messages)
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content=reply.content,
+                tool_calls=reply.tool_calls,
+                invalid_tool_calls=reply.invalid_tool_calls,
+                additional_kwargs=reply.additional_kwargs,
+            )
+        )
+
+
+@pytest.fixture
+def scripted(monkeypatch):
+    fake = ScriptedModel()
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.setattr("services.ai.openai.ChatOpenAI", lambda **kwargs: fake)
+    return fake
+
+
+TOOL_CALL = {
+    "content": "",
+    "tool_calls": [{"name": "metadata_search", "args": {"query": "rivers"}, "id": "t1"}],
+}
+EMPTY_REPLIES = {
+    "empty": [{"content": ""}],
+    "whitespace": [{"content": " \n"}],
+    # The frontend's String.trim() strips U+FEFF; Python's str.strip() does not.
+    "byte_order_mark": [{"content": "\ufeff"}],
+    "reasoning_only": [{"content": [{"type": "reasoning", "reasoning": "Thinking"}]}],
+    # Streamed "{" would merge into a valid call with {} args, so use args that stay invalid.
+    "invalid_tool_call": [
+        {
+            "content": "",
+            "invalid_tool_calls": [
+                {"name": "metadata_search", "args": "not json", "id": "bad", "error": "Bad JSON"}
+            ],
+        }
+    ],
+    "after_tool_call": [TOOL_CALL, {"content": ""}],
+}
+
+
+def visible_ai_text(messages):
+    """What the frontend shows: AI messages with non-blank string content."""
+    return [
+        m["content"]
+        for m in messages
+        if m["type"] == "ai" and isinstance(m["content"], str) and m["content"].strip()
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("reply", EMPTY_REPLIES)
+async def test_empty_reply_gets_visible_answer(async_client, scripted, reply, streaming):
+    from services.single_agent import EMPTY_REPLY_MESSAGE
+
+    scripted.replies = [dict(r) for r in EMPTY_REPLIES[reply]]
+    if streaming:
+        response = await async_client.post("/api/chat/stream", json=payload())
+        events = sse_events(response.text)
+        assert events[-1] == ("done", {"status": "complete"})
+        assert "error" not in [name for name, _ in events]
+        messages = dict(events)["result"]["messages"]
+    else:
+        response = await async_client.post("/api/chat", json=payload())
+        assert response.status_code == 200
+        messages = response.json()["messages"]
+
+    assert len(scripted.inputs) == len(EMPTY_REPLIES[reply])
+    assert messages[-1]["content"] == EMPTY_REPLY_MESSAGE
+    assert visible_ai_text(messages) == [EMPTY_REPLY_MESSAGE]
+
+
+@pytest.mark.asyncio
+async def test_plan_continuation_after_empty_reply(async_client, scripted, monkeypatch):
+    from services.single_agent import EMPTY_REPLY_MESSAGE
+
+    plan = ExecutionPlan(
+        goal="Find and style rivers",
+        steps=[
+            PlanStep(step_number=i, title=title, description=title, tool_hint=title)
+            for i, title in enumerate(["metadata_search", "style_map_layers"], 1)
+        ],
+    )
+    monkeypatch.setattr("services.planner.create_execution_plan", AsyncMock(return_value=plan))
+    scripted.replies = [{"content": ""}]
+
+    response = await async_client.post("/api/chat/stream", json=payload(planning=True))
+    events = sse_events(response.text)
+    assert events[-1] == ("done", {"status": "complete"})
+    shown = visible_ai_text(dict(events)["result"]["messages"])
+    assert shown[0] == EMPTY_REPLY_MESSAGE
+    assert shown[-1] == "Finished"
+
+    # Providers such as Anthropic reject an empty assistant turn in the history.
+    assert len(scripted.inputs) > 1
+    for model_input in scripted.inputs:
+        for message in model_input:
+            if isinstance(message, AIMessage) and not message.tool_calls:
+                assert message.text.strip()
+
+
+REFUSAL = "I can't help with that."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"content": "", "additional_kwargs": {"refusal": REFUSAL}},
+        {"content": [{"type": "refusal", "refusal": REFUSAL}]},
+    ],
+    ids=["chat_completions", "responses_api"],
+)
+async def test_refusal_text_reaches_the_user(async_client, scripted, reply, streaming):
+    scripted.replies = [reply]
+    if streaming:
+        response = await async_client.post("/api/chat/stream", json=payload())
+        messages = dict(sse_events(response.text))["result"]["messages"]
+    else:
+        response = await async_client.post("/api/chat", json=payload())
+        messages = response.json()["messages"]
+    assert messages[-1]["content"] == REFUSAL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "text", "text": "Answer"}],
+        [{"type": "reasoning", "reasoning": "Thinking"}, {"type": "text", "text": "Answer"}],
+    ],
+    ids=["text_block", "reasoning_and_text"],
+)
+async def test_content_block_answer_is_kept(async_client, scripted, content):
+    from services.single_agent import EMPTY_REPLY_MESSAGE
+
+    scripted.replies = [{"content": content}]
+    response = await async_client.post("/api/chat", json=payload())
+    assert response.json()["messages"][-1]["content"] != EMPTY_REPLY_MESSAGE
+    assert "Answer" in json.dumps(response.json()["messages"][-1]["content"])
+
+    scripted.replies = [{"content": content}]
+    response = await async_client.post("/api/chat/stream", json=payload())
+    assert visible_ai_text(dict(sse_events(response.text))["result"]["messages"]) == ["Answer"]
+
+
+@pytest.mark.asyncio
+async def test_empty_reply_log_names_the_request(async_client, scripted, caplog):
+    scripted.replies = [{"content": "", "response_metadata": {"model_name": "gpt-4o-mini"}}]
+    with caplog.at_level("WARNING", logger="services.single_agent"):
+        await async_client.post("/api/chat", json=payload())
+    [record] = [r for r in caplog.records if "empty reply" in r.getMessage()]
+    assert "session: loop-test" in record.getMessage()
+    assert "model: gpt-4o-mini" in record.getMessage()

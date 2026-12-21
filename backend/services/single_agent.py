@@ -4,12 +4,13 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import BaseMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
 from models.settings_model import ModelSettings, ToolConfig
 from models.states import GeoDataAgentState, get_minimal_debug_state
+from services.agent_budget import AgentBudget, AgentCallLimit
 from services.ai.llm_config import get_llm
 from services.conversation_manager import ConversationManager
 from services.default_agent_settings import (
@@ -70,6 +71,68 @@ class _ParallelToolCallsMiddleware(AgentMiddleware):
 
     async def awrap_model_call(self, request, handler):
         return await handler(self._override(request))
+
+
+EMPTY_REPLY_MESSAGE = (
+    "I couldn't produce an answer this time. Please try again or rephrase your request."
+)
+
+
+class _EmptyReplyMiddleware(AgentMiddleware):
+    """Replace a model reply that would show the user nothing (#344).
+
+    A reply with no text and no tool calls ends the agent loop. Providers return
+    one after a content filter, an output token limit, reasoning-only output or a
+    malformed tool call, and both chat routes would then send a blank answer.
+    Replacing it in the state, under the same message id, also keeps the empty
+    turn out of the history sent on plan continuations and with the next request.
+    A refusal carries its own text outside the content, so the user gets that.
+    """
+
+    @staticmethod
+    def _blank(text):
+        # The frontend's String.trim() also removes U+FEFF, which str.strip() keeps.
+        return not text.replace("\ufeff", "").strip()
+
+    @classmethod
+    def _refusal(cls, reply):
+        # Chat Completions: additional_kwargs; Responses API: a refusal content block.
+        candidates = [reply.additional_kwargs.get("refusal")]
+        if isinstance(reply.content, list):
+            candidates += [
+                block.get("refusal")
+                for block in reply.content
+                if isinstance(block, dict) and block.get("type") == "refusal"
+            ]
+        return next((c for c in candidates if isinstance(c, str) and not cls._blank(c)), None)
+
+    def after_model(self, state, runtime):
+        messages = state.get("messages") or []
+        reply = messages[-1] if messages else None
+        if not isinstance(reply, AIMessage) or reply.tool_calls or not self._blank(reply.text):
+            return None
+        metadata = dict(reply.response_metadata or {})
+        refusal = self._refusal(reply)
+        options = state.get("options")
+        if isinstance(options, dict):
+            session_id = options.get("session_id")
+        else:
+            session_id = getattr(options, "session_id", None)
+        logger.warning(
+            "Model returned %s (session: %s, model: %s, finish reason: %s); sending %s",
+            "a refusal without text content" if refusal else "an empty reply",
+            session_id,
+            metadata.get("model_name") or metadata.get("model"),
+            metadata.get("finish_reason") or metadata.get("stop_reason"),
+            "the refusal text" if refusal else "a fallback message",
+        )
+        fallback = AIMessage(
+            content=refusal or EMPTY_REPLY_MESSAGE,
+            id=reply.id,
+            response_metadata=metadata,
+            usage_metadata=reply.usage_metadata,
+        )
+        return {"messages": [fallback]}
 
 
 # Module-level conversation managers (per session)
@@ -475,9 +538,13 @@ async def create_geo_agent(
         tools=tools,
         model=llm,
         system_prompt=system_prompt,
-        middleware=[_ParallelToolCallsMiddleware(parallel_tool_calls)],
+        middleware=[
+            _ParallelToolCallsMiddleware(parallel_tool_calls),
+            AgentCallLimit(),
+            _EmptyReplyMiddleware(),
+        ],
         debug=debug_enabled,
-        # context_schema=GeoData,
+        context_schema=AgentBudget,
         # response_format=GeoData
     )
     return agent, llm
