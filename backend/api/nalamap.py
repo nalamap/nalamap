@@ -927,7 +927,9 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                     if isinstance(msg, HumanMessage):
                         serializable_messages.append({"type": "human", "content": msg.content})
                     elif isinstance(msg, AIMessage):
-                        serializable_messages.append({"type": "ai", "content": msg.content})
+                        # The stream client shows string content only; content blocks
+                        # (thinking, citations, Responses API) would arrive as blank.
+                        serializable_messages.append({"type": "ai", "content": str(msg.text)})
                     elif isinstance(msg, SystemMessage):
                         serializable_messages.append({"type": "system", "content": msg.content})
 

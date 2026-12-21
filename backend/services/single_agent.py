@@ -86,20 +86,36 @@ class _EmptyReplyMiddleware(AgentMiddleware):
     malformed tool call, and both chat routes would then send a blank answer.
     Replacing it in the state, under the same message id, also keeps the empty
     turn out of the history sent on plan continuations and with the next request.
+    A refusal carries its own text outside the content, so the user gets that.
     """
+
+    @staticmethod
+    def _refusal(reply):
+        # Chat Completions: additional_kwargs; Responses API: a refusal content block.
+        candidates = [reply.additional_kwargs.get("refusal")]
+        if isinstance(reply.content, list):
+            candidates += [
+                block.get("refusal")
+                for block in reply.content
+                if isinstance(block, dict) and block.get("type") == "refusal"
+            ]
+        return next((c for c in candidates if isinstance(c, str) and c.strip()), None)
 
     def after_model(self, state, runtime):
         messages = state.get("messages") or []
         reply = messages[-1] if messages else None
         if not isinstance(reply, AIMessage) or reply.tool_calls or reply.text.strip():
             return None
-        metadata = reply.response_metadata or {}
+        metadata = dict(reply.response_metadata or {})
+        refusal = self._refusal(reply)
         logger.warning(
-            "Model returned an empty reply (finish reason: %s); sending fallback message",
+            "Model returned %s (finish reason: %s); sending %s",
+            "a refusal without text content" if refusal else "an empty reply",
             metadata.get("finish_reason") or metadata.get("stop_reason"),
+            "the refusal text" if refusal else "a fallback message",
         )
         fallback = AIMessage(
-            content=EMPTY_REPLY_MESSAGE,
+            content=refusal or EMPTY_REPLY_MESSAGE,
             id=reply.id,
             response_metadata=metadata,
             usage_metadata=reply.usage_metadata,

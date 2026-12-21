@@ -292,6 +292,7 @@ class ScriptedModel(BaseChatModel):
                 content=reply.content,
                 tool_calls=reply.tool_calls,
                 invalid_tool_calls=reply.invalid_tool_calls,
+                additional_kwargs=reply.additional_kwargs,
             )
         )
 
@@ -384,3 +385,49 @@ async def test_plan_continuation_after_empty_reply(async_client, scripted, monke
         for message in model_input:
             if isinstance(message, AIMessage) and not message.tool_calls:
                 assert message.text.strip()
+
+
+REFUSAL = "I can't help with that."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"content": "", "additional_kwargs": {"refusal": REFUSAL}},
+        {"content": [{"type": "refusal", "refusal": REFUSAL}]},
+    ],
+    ids=["chat_completions", "responses_api"],
+)
+async def test_refusal_text_reaches_the_user(async_client, scripted, reply, streaming):
+    scripted.replies = [reply]
+    if streaming:
+        response = await async_client.post("/api/chat/stream", json=payload())
+        messages = dict(sse_events(response.text))["result"]["messages"]
+    else:
+        response = await async_client.post("/api/chat", json=payload())
+        messages = response.json()["messages"]
+    assert messages[-1]["content"] == REFUSAL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "text", "text": "Answer"}],
+        [{"type": "reasoning", "reasoning": "Thinking"}, {"type": "text", "text": "Answer"}],
+    ],
+    ids=["text_block", "reasoning_and_text"],
+)
+async def test_content_block_answer_is_kept(async_client, scripted, content):
+    from services.single_agent import EMPTY_REPLY_MESSAGE
+
+    scripted.replies = [{"content": content}]
+    response = await async_client.post("/api/chat", json=payload())
+    assert response.json()["messages"][-1]["content"] != EMPTY_REPLY_MESSAGE
+    assert "Answer" in json.dumps(response.json()["messages"][-1]["content"])
+
+    scripted.replies = [{"content": content}]
+    response = await async_client.post("/api/chat/stream", json=payload())
+    assert visible_ai_text(dict(sse_events(response.text))["result"]["messages"]) == ["Answer"]
