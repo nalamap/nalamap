@@ -284,6 +284,106 @@ test.describe("Streaming Chat Interface", () => {
     await expect(page.getByText("An error occurred")).toBeVisible({ timeout: 5000 });
   });
 
+  test("should mark a tool as failed when tool_end carries an error", async ({ page }) => {
+    const LONG_ERROR =
+      "ConnectionError: HTTPSConnectionPool(host='nominatim.openstreetmap.org',port=443):Max_retries_exceeded_with_url:/search?…";
+    // The backend sends this when a tool raises; the agent continues with the error result.
+    await mockSSEStream(page, [
+      {
+        event: "tool_start",
+        data: { tool: "geocode_using_nominatim_to_geostate", input: { query: "Berlin" } },
+      },
+      {
+        event: "tool_end",
+        data: {
+          tool: "geocode_using_nominatim_to_geostate",
+          error: LONG_ERROR,
+          output_preview: LONG_ERROR,
+          is_state_update: false,
+          output_type: "error",
+        },
+      },
+      { event: "llm_token", data: { token: "Nominatim is unreachable" } },
+      { event: "llm_token", data: { token: " right now." } },
+      { event: "llm_token", data: { token: " Trying Overpass instead." } },
+      {
+        event: "result",
+        data: {
+          messages: [
+            { type: "human", content: "Find Berlin" },
+            { type: "ai", content: "Nominatim is unreachable right now." },
+          ],
+          geodata_results: [],
+          geodata_layers: [],
+          metrics: {},
+        },
+      },
+      { event: "done", data: { status: "complete" } },
+    ]);
+    await page.goto("/map");
+
+    const input = page.getByPlaceholder("Ask about maps, search for data, or request analysis...");
+    await input.fill("Find Berlin");
+    await input.press("Enter");
+
+    const tool = page.locator(".tool-progress-item").first();
+    await expect(tool.locator(".tool-error")).toBeVisible({ timeout: 5000 });
+    const message = tool.locator(".tool-progress-error-msg");
+    await expect(message).toHaveText(LONG_ERROR);
+    await expect(message).toHaveAttribute("title", LONG_ERROR);
+    await expect(tool.locator(".tool-check")).toHaveCount(0);
+    // A long error wraps inside the row instead of overflowing the panel.
+    const row = await tool.boundingBox();
+    const text = await message.boundingBox();
+    expect(row && text && text.x + text.width <= row.x + row.width + 1).toBe(true);
+
+    await expect(page.getByText("Nominatim is unreachable right now.")).toBeVisible({
+      timeout: 5000,
+    });
+  });
+
+  test("should mark only the failed call when two calls share a tool name", async ({ page }) => {
+    const tool = "geocode_using_nominatim_to_geostate";
+    await mockSSEStream(page, [
+      { event: "tool_start", data: { tool, input: { query: "Berlin" }, run_id: "run-a" } },
+      { event: "tool_start", data: { tool, input: { query: "Potsdam" }, run_id: "run-b" } },
+      {
+        event: "tool_end",
+        data: { tool, output: "Found Potsdam", output_preview: "Found Potsdam", run_id: "run-b" },
+      },
+      {
+        event: "tool_end",
+        data: { tool, error: "TimeoutError", output_preview: "TimeoutError", run_id: "run-a" },
+      },
+      { event: "llm_token", data: { token: "Potsdam is on the map;" } },
+      { event: "llm_token", data: { token: " Berlin timed out." } },
+      { event: "llm_token", data: { token: " Retrying later." } },
+      {
+        event: "result",
+        data: {
+          messages: [
+            { type: "human", content: "Find Berlin and Potsdam" },
+            { type: "ai", content: "Potsdam is on the map; Berlin timed out." },
+          ],
+          geodata_results: [],
+          geodata_layers: [],
+          metrics: {},
+        },
+      },
+      { event: "done", data: { status: "complete" } },
+    ]);
+    await page.goto("/map");
+
+    const input = page.getByPlaceholder("Ask about maps, search for data, or request analysis...");
+    await input.fill("Find Berlin and Potsdam");
+    await input.press("Enter");
+
+    const items = page.locator(".tool-progress-item");
+    await expect(items.nth(0).locator(".tool-error")).toBeVisible({ timeout: 5000 });
+    await expect(items.nth(1).locator(".tool-check")).toBeVisible();
+    await expect(items.nth(1).locator(".tool-error")).toHaveCount(0);
+  });
+
   test("should clear streaming state after completion", async ({ page }) => {
     await mockSSEStream(page, [
       {
