@@ -2,7 +2,7 @@ import logging
 from typing import Any, Dict, List
 
 from fastapi import APIRouter
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from pydantic import BaseModel
 
 from models.geodata import GeoDataObject
@@ -106,6 +106,17 @@ async def auto_style_layers(request: AutoStyleRequest):
 
         # Invoke the single agent to apply automatic styling
         result = single_agent.invoke(state, debug=False)
+
+        # Tool exceptions reach the agent as error results instead of raising (#346), so a
+        # run whose last tool result failed did not finish the styling.
+        tool_results = [m for m in result.get("messages", []) if isinstance(m, ToolMessage)]
+        if tool_results and tool_results[-1].status == "error":
+            logger.warning("Automatic styling failed: %s", tool_results[-1].content[:200])
+            return AutoStyleResponse(
+                success=False,
+                message="Error applying automatic styling",
+                styled_layers=request.layers,
+            )
 
         # Get the updated layers with applied styling
         updated_layers = result.get("geodata_layers", geodata_layers)

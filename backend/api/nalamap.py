@@ -15,6 +15,7 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langgraph.errors import GraphBubbleUp
 
 from models.geodata import GeoDataObject, mock_geodata_objects
 from models.messages.chat_messages import NaLaMapRequest, NaLaMapResponse
@@ -762,6 +763,7 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                                 "tool": tool_name,
                                 "input": serializable_input,
                                 "plan_step": matched_step,
+                                "run_id": run_id,
                             }
                         )
                         yield f"data: {data}\n\n"
@@ -791,6 +793,7 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                                 "is_state_update": True,
                                 "output_type": "state",
                                 "plan_step": matched_step,
+                                "run_id": run_id,
                             }
                         else:
                             output_str = str(serializable_output)
@@ -802,15 +805,19 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                                 "is_state_update": False,
                                 "output_type": type(serializable_output).__name__,
                                 "plan_step": matched_step,
+                                "run_id": run_id,
                             }
 
                         yield "event: tool_end\n"
                         data = json.dumps(output_data)
                         yield f"data: {data}\n\n"
 
-                    elif event_type == "on_tool_error":
+                    elif event_type == "on_tool_error" and not isinstance(
+                        event_data.get("error"), GraphBubbleUp
+                    ):
                         # ToolErrorMiddleware hands the error to the model; here the
                         # client marks the call failed instead of leaving it running.
+                        # An interrupt only pauses the call, so it is not reported.
                         run_id = event.get("run_id")
                         matched_step = None
                         if execution_plan and run_id:
@@ -824,6 +831,7 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                             "is_state_update": False,
                             "output_type": "error",
                             "plan_step": matched_step,
+                            "run_id": run_id,
                         }
                         yield f"data: {json.dumps(error_data)}\n\n"
 

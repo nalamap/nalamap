@@ -336,6 +336,48 @@ test.describe("Streaming Chat Interface", () => {
     });
   });
 
+  test("should mark only the failed call when two calls share a tool name", async ({ page }) => {
+    const tool = "geocode_using_nominatim_to_geostate";
+    await mockSSEStream(page, [
+      { event: "tool_start", data: { tool, input: { query: "Berlin" }, run_id: "run-a" } },
+      { event: "tool_start", data: { tool, input: { query: "Potsdam" }, run_id: "run-b" } },
+      {
+        event: "tool_end",
+        data: { tool, output: "Found Potsdam", output_preview: "Found Potsdam", run_id: "run-b" },
+      },
+      {
+        event: "tool_end",
+        data: { tool, error: "TimeoutError", output_preview: "TimeoutError", run_id: "run-a" },
+      },
+      { event: "llm_token", data: { token: "Potsdam is on the map;" } },
+      { event: "llm_token", data: { token: " Berlin timed out." } },
+      { event: "llm_token", data: { token: " Retrying later." } },
+      {
+        event: "result",
+        data: {
+          messages: [
+            { type: "human", content: "Find Berlin and Potsdam" },
+            { type: "ai", content: "Potsdam is on the map; Berlin timed out." },
+          ],
+          geodata_results: [],
+          geodata_layers: [],
+          metrics: {},
+        },
+      },
+      { event: "done", data: { status: "complete" } },
+    ]);
+    await page.goto("/map");
+
+    const input = page.getByPlaceholder("Ask about maps, search for data, or request analysis...");
+    await input.fill("Find Berlin and Potsdam");
+    await input.press("Enter");
+
+    const items = page.locator(".tool-progress-item");
+    await expect(items.nth(0).locator(".tool-error")).toBeVisible({ timeout: 5000 });
+    await expect(items.nth(1).locator(".tool-check")).toBeVisible();
+    await expect(items.nth(1).locator(".tool-error")).toHaveCount(0);
+  });
+
   test("should clear streaming state after completion", async ({ page }) => {
     await mockSSEStream(page, [
       {

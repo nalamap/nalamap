@@ -508,8 +508,10 @@ async def test_tool_exception_reaches_the_model(
     assert "secret-key" not in result.content
     assert visible_ai_text(messages)[-1] == "Finished"
     if streaming:
+        [tool_start] = [data for name, data in events if name == "tool_start"]
         [tool_end] = [data for name, data in events if name == "tool_end"]
         assert tool_end["tool"] == NOMINATIM
+        assert tool_end["run_id"] and tool_end["run_id"] == tool_start["run_id"]
         assert tool_end["error"].startswith(TOOL_FAILURES[kind].split(".")[-1])
         assert len(tool_end["error"]) <= 150 and "secret-key" not in tool_end["error"]
 
@@ -539,8 +541,20 @@ async def test_failing_call_next_to_a_working_one(async_client, scripted, monkey
         )
 
 
+def invalid_resume():
+    from langgraph.errors import _mark_invalid_resume
+
+    error = ValueError("resume value does not match the schema")
+    _mark_invalid_resume(error)
+    return error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [GraphInterrupt(), invalid_resume(), asyncio.CancelledError()],
+    ids=["interrupt", "invalid_resume", "cancelled"],
+)
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [GraphInterrupt(), asyncio.CancelledError()])
 async def test_interrupts_and_cancellation_still_propagate(error):
     from services.agent_errors import ToolErrorMiddleware
 
@@ -571,3 +585,50 @@ def test_tool_error_text_is_short_and_drops_query_strings():
     long = tool_error_text(ValueError("x" * 1000))
     assert long.startswith("ValueError: ") and long.endswith("…")
     assert len(long) == len("ValueError: ") + ERROR_DETAIL_LIMIT
+
+    for secret_text, kept in [
+        ("could not connect to postgresql://geo:hunter2@db:5432/gis", "postgresql://…@db"),
+        ("401 for header Authorization: Bearer sk-live-abcdefgh123", "Bearer …"),
+        ("upstream said api_key=abc123 is invalid", "api_key=…"),
+        ("request failed: token: abcdef0123", "token: …"),
+    ]:
+        text = tool_error_text(RuntimeError(secret_text))
+        assert kept in text
+        assert not any(s in text for s in ["hunter2", "sk-live", "abc123", "abcdef0123"])
+    # A bare question mark is ordinary text, not a query string.
+    assert tool_error_text(RuntimeError("Is /data/x ready? no")) == (
+        "RuntimeError: Is /data/x ready? no"
+    )
+
+
+def test_tool_error_text_survives_hostile_exceptions():
+    import time
+
+    from services.agent_errors import tool_error_text
+
+    class Unprintable(Exception):
+        def __str__(self):
+            raise ValueError("no text")
+
+    assert tool_error_text(Unprintable()) == "Unprintable"
+    started = time.perf_counter()
+    tool_error_text(RuntimeError("/a" * 500_000))  # slashes without spaces: worst case
+    assert time.perf_counter() - started < 1
+
+
+@pytest.mark.asyncio
+async def test_interrupted_tool_is_not_reported_as_failed(async_client, stream_agent):
+    async def events(*args, **kwargs):
+        yield {"event": "on_tool_start", "name": "ask_user", "run_id": "r1", "data": {}}
+        yield {
+            "event": "on_tool_error",
+            "name": "ask_user",
+            "run_id": "r1",
+            "data": {"error": GraphInterrupt()},
+        }
+        yield end_event()
+
+    stream_agent.astream_events = events
+    response = await async_client.post("/api/chat/stream", json=payload())
+    assert "event: tool_start" in response.text
+    assert "event: tool_end" not in response.text

@@ -413,6 +413,7 @@ export function useNaLaMapAgent(apiUrl: string) {
                   status: "running",
                   input: data.input, // Store tool input parameters
                   plan_step: data.plan_step ?? null,
+                  run_id: data.run_id,
                 });
                 break;
 
@@ -432,6 +433,7 @@ export function useNaLaMapAgent(apiUrl: string) {
                   data.output_preview, // preview
                   data.is_state_update, // state update flag
                   data.output_type, // output type
+                  data.run_id,
                 );
                 break;
 

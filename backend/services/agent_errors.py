@@ -7,13 +7,35 @@ from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from langgraph.errors import GraphBubbleUp
 
+try:
+    from langgraph.errors import is_invalid_resume
+except ImportError:  # older langgraph never marks resume errors
+
+    def is_invalid_resume(error: BaseException) -> bool:
+        return False
+
+
 logger = logging.getLogger(__name__)
 
 ERROR_DETAIL_LIMIT = 300
 # The tool progress panel shows the error under the tool name, so keep it short there.
 UI_ERROR_DETAIL_LIMIT = 120
-# Query strings can carry API keys or user input; keep the host and path only.
-_URL_QUERY = re.compile(r"((?:https?://|/)[^\s?'\"<>]*)\?[^\s'\"<>)]*")
+# Only this much of an exception's text is redacted and kept; it also bounds regex cost.
+_SCAN_LIMIT = 4 * ERROR_DETAIL_LIMIT
+# Credentials and query strings (which can carry API keys or user input) are dropped.
+_REDACTIONS = [
+    (re.compile(r"(\b[a-z][a-z0-9+.-]*://)[^\s/@'\"]+@", re.I), r"\1…@"),
+    (re.compile(r"\b(bearer|basic|token)(\s+)[A-Za-z0-9._~+/=-]{8,}", re.I), r"\1\2…"),
+    (
+        re.compile(
+            r"\b(api[_-]?key|apikey|key|token|access[_-]?token|secret|password|passwd|pwd)"
+            r"(\s*[=:]\s*)[^\s&'\",;)]+",
+            re.I,
+        ),
+        r"\1\2…",
+    ),
+    (re.compile(r"((?:https?://|/)[^\s?'\"<>]*)\?[^\s'\"<>)]+"), r"\1?…"),
+]
 
 
 def session_id_of(state):
@@ -26,10 +48,16 @@ def session_id_of(state):
 
 def tool_error_text(error, limit: int = ERROR_DETAIL_LIMIT) -> str:
     """Short description of a tool failure, safe to show the model and the user."""
-    detail = "" if error is None else _URL_QUERY.sub(r"\1?…", str(error)).strip()
+    name = type(error).__name__ if isinstance(error, BaseException) else "Error"
+    try:
+        detail = "" if error is None else str(error)[:_SCAN_LIMIT]
+    except Exception:  # an exception whose __str__ fails still gets reported
+        detail = ""
+    for pattern, replacement in _REDACTIONS:
+        detail = pattern.sub(replacement, detail)
+    detail = detail.strip()
     if len(detail) > limit:
         detail = detail[: limit - 1] + "…"
-    name = type(error).__name__ if isinstance(error, BaseException) else "Error"
     return f"{name}: {detail}" if detail else name
 
 
@@ -40,9 +68,14 @@ class ToolErrorMiddleware(AgentMiddleware):
     other exception, which ends the agent run: /api/chat answers with a generic retry
     message and /api/chat/stream ends without a result. With an error result the model
     can explain the failure or try another tool, within the model-call budget, and in a
-    parallel batch the other calls keep their results. Interrupts (GraphBubbleUp) and
-    cancellation (a BaseException) still propagate.
+    parallel batch the other calls keep their results. Interrupts (GraphBubbleUp),
+    invalid interrupt resumes (as in ToolNode) and cancellation (a BaseException) still
+    propagate.
     """
+
+    @staticmethod
+    def _propagates(error: Exception) -> bool:
+        return isinstance(error, GraphBubbleUp) or is_invalid_resume(error)
 
     def _error_result(self, request, error: Exception) -> ToolMessage:
         call = request.tool_call
@@ -66,15 +99,15 @@ class ToolErrorMiddleware(AgentMiddleware):
     def wrap_tool_call(self, request, handler):
         try:
             return handler(request)
-        except GraphBubbleUp:
-            raise
         except Exception as error:
+            if self._propagates(error):
+                raise
             return self._error_result(request, error)
 
     async def awrap_tool_call(self, request, handler):
         try:
             return await handler(request)
-        except GraphBubbleUp:
-            raise
         except Exception as error:
+            if self._propagates(error):
+                raise
             return self._error_result(request, error)

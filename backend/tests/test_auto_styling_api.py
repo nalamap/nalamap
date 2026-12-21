@@ -1,6 +1,7 @@
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from langchain_core.messages import ToolMessage
 
 from api import auto_styling
 
@@ -118,3 +119,28 @@ def test_auto_style_layers_returns_original_for_pre_styled_layer(auto_styling_cl
     returned_style = data["styled_layers"][0]["style"]
     for key, value in custom_style.items():
         assert returned_style[key] == value
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_auto_style_layers_reports_a_failed_tool_call(auto_styling_client, monkeypatch, recovered):
+    """#346: a tool exception now reaches the agent as an error result, not an exception."""
+    failed = ToolMessage(content="Error: style_map_layers failed", tool_call_id="1", status="error")
+    styled = ToolMessage(content="Styled 1 layer", tool_call_id="2")
+
+    class DummyAgent:
+        def invoke(self, state, debug=False):
+            messages = [failed, styled] if recovered else [failed]
+            return {"geodata_layers": state["geodata_layers"], "messages": messages}
+
+    async def _fake_create():
+        return DummyAgent(), None
+
+    monkeypatch.setattr(auto_styling, "create_geo_agent", _fake_create)
+    layer = make_layer_payload()
+    response = auto_styling_client.post("/auto-style", json={"layers": [layer]})
+
+    data = response.json()
+    assert data["success"] is recovered
+    if not recovered:
+        assert data["message"] == "Error applying automatic styling"
+        assert data["styled_layers"][0]["style"] == layer["style"]
