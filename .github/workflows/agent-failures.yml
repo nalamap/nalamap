@@ -1,0 +1,46 @@
+name: Agent failure tests
+
+# Offline checks of how the agent handles failures (a model stuck calling tools, an empty
+# reply, tool problems), with AgentProbe. Optional and non-blocking: a failure here is
+# reported but doesn't block a merge. No secrets, no network calls from the tests, no
+# model or geocoding service: AgentProbe answers every model request and stubs the tools.
+
+on:
+  pull_request:
+    paths: ["backend/**"]
+
+permissions:
+  contents: read
+
+jobs:
+  agent-failures:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Install Poetry
+        run: python -m pip install poetry==2.5.3
+
+      - name: Install dependencies (the project's lock, unchanged)
+        run: |
+          poetry config virtualenvs.in-project true
+          poetry install --no-interaction --no-ansi
+
+      - name: Add AgentProbe (one wheel, pinned by hash, no dependencies)
+        run: >-
+          poetry run python -m pip install --require-hashes --no-deps --only-binary=:all:
+          -r tests/agent_failures/requirements.txt
+
+      - name: Run the agent failure tests
+        run: poetry run python -m pytest tests/agent_failures

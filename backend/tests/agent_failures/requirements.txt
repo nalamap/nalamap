@@ -1,0 +1,8 @@
+# Bump AgentProbe in a separate PR changing only this file. Link the release's
+# attestation run and changelog in the PR description.
+# The only package the agent failure tests add: AgentProbe has no required dependencies,
+# and the app's own LangChain is used. Pinned by hash (the 1.9.3 wheel on PyPI, built and
+# attested by https://github.com/chhayankjain/agentprobe-toolkit/actions/runs/50684127418).
+# Install with: pip install --require-hashes --no-deps -r tests/agent_failures/requirements.txt
+agentprobe-toolkit==1.9.3 \
+    --hash=sha256:e295877f6dfded9bac85acee9cff5867fb2e89bdf6e42b6498bf9aca429927d2
