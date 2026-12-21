@@ -121,26 +121,52 @@ def test_auto_style_layers_returns_original_for_pre_styled_layer(auto_styling_cl
         assert returned_style[key] == value
 
 
-@pytest.mark.parametrize("recovered", [False, True])
-def test_auto_style_layers_reports_a_failed_tool_call(auto_styling_client, monkeypatch, recovered):
-    """#346: a tool exception now reaches the agent as an error result, not an exception."""
+def restyled(layers, ids):
+    """New layer objects with custom colours for `ids`, as style_map_layers returns them."""
+    out = []
+    for layer in layers:
+        data = layer.model_dump()
+        if layer.id in ids:
+            data["style"].update(stroke_color="#123456", fill_color="#654321")
+        out.append(type(layer)(**data))
+    return out
+
+
+@pytest.mark.parametrize(
+    "after_failure, styled_ids, success",
+    [
+        pytest.param([], set(), False, id="nothing-after"),
+        pytest.param(["Layer info"], set(), False, id="inspection-only"),
+        pytest.param(["Styled 1 layer"], {"layer-2"}, False, id="other-layer-styled"),
+        pytest.param(["Styled 2 layers"], {"layer-1", "layer-2"}, True, id="retry-styled-all"),
+    ],
+)
+def test_auto_style_layers_reports_a_failed_tool_call(
+    auto_styling_client, monkeypatch, after_failure, styled_ids, success
+):
+    """#346: a tool exception now reaches the agent as an error result, not an exception.
+    The run still fails unless every layer that needed styling ends up styled."""
     failed = ToolMessage(content="Error: style_map_layers failed", tool_call_id="1", status="error")
-    styled = ToolMessage(content="Styled 1 layer", tool_call_id="2")
+    later = [ToolMessage(content=c, tool_call_id=str(i + 2)) for i, c in enumerate(after_failure)]
 
     class DummyAgent:
         def invoke(self, state, debug=False):
-            messages = [failed, styled] if recovered else [failed]
-            return {"geodata_layers": state["geodata_layers"], "messages": messages}
+            layers = restyled(state["geodata_layers"], styled_ids)
+            return {"geodata_layers": layers, "messages": [failed, *later]}
 
     async def _fake_create():
         return DummyAgent(), None
 
     monkeypatch.setattr(auto_styling, "create_geo_agent", _fake_create)
-    layer = make_layer_payload()
-    response = auto_styling_client.post("/auto-style", json={"layers": [layer]})
+    layers = [make_layer_payload(), make_layer_payload(id="layer-2", name="Lakes")]
+    response = auto_styling_client.post("/auto-style", json={"layers": layers})
 
     data = response.json()
-    assert data["success"] is recovered
-    if not recovered:
+    assert data["success"] is success
+    if success:
+        assert all(item["style"]["fill_color"] == "#654321" for item in data["styled_layers"])
+    else:
         assert data["message"] == "Error applying automatic styling"
-        assert data["styled_layers"][0]["style"] == layer["style"]
+        assert [item["style"] for item in data["styled_layers"]] == [
+            item["style"] for item in layers
+        ]
