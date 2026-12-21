@@ -312,6 +312,8 @@ TOOL_CALL = {
 EMPTY_REPLIES = {
     "empty": [{"content": ""}],
     "whitespace": [{"content": " \n"}],
+    # The frontend's String.trim() strips U+FEFF; Python's str.strip() does not.
+    "byte_order_mark": [{"content": "\ufeff"}],
     "reasoning_only": [{"content": [{"type": "reasoning", "reasoning": "Thinking"}]}],
     # Streamed "{" would merge into a valid call with {} args, so use args that stay invalid.
     "invalid_tool_call": [
@@ -431,3 +433,13 @@ async def test_content_block_answer_is_kept(async_client, scripted, content):
     scripted.replies = [{"content": content}]
     response = await async_client.post("/api/chat/stream", json=payload())
     assert visible_ai_text(dict(sse_events(response.text))["result"]["messages"]) == ["Answer"]
+
+
+@pytest.mark.asyncio
+async def test_empty_reply_log_names_the_request(async_client, scripted, caplog):
+    scripted.replies = [{"content": "", "response_metadata": {"model_name": "gpt-4o-mini"}}]
+    with caplog.at_level("WARNING", logger="services.single_agent"):
+        await async_client.post("/api/chat", json=payload())
+    [record] = [r for r in caplog.records if "empty reply" in r.getMessage()]
+    assert "session: loop-test" in record.getMessage()
+    assert "model: gpt-4o-mini" in record.getMessage()

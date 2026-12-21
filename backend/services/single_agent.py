@@ -90,7 +90,12 @@ class _EmptyReplyMiddleware(AgentMiddleware):
     """
 
     @staticmethod
-    def _refusal(reply):
+    def _blank(text):
+        # The frontend's String.trim() also removes U+FEFF, which str.strip() keeps.
+        return not text.replace("\ufeff", "").strip()
+
+    @classmethod
+    def _refusal(cls, reply):
         # Chat Completions: additional_kwargs; Responses API: a refusal content block.
         candidates = [reply.additional_kwargs.get("refusal")]
         if isinstance(reply.content, list):
@@ -99,18 +104,25 @@ class _EmptyReplyMiddleware(AgentMiddleware):
                 for block in reply.content
                 if isinstance(block, dict) and block.get("type") == "refusal"
             ]
-        return next((c for c in candidates if isinstance(c, str) and c.strip()), None)
+        return next((c for c in candidates if isinstance(c, str) and not cls._blank(c)), None)
 
     def after_model(self, state, runtime):
         messages = state.get("messages") or []
         reply = messages[-1] if messages else None
-        if not isinstance(reply, AIMessage) or reply.tool_calls or reply.text.strip():
+        if not isinstance(reply, AIMessage) or reply.tool_calls or not self._blank(reply.text):
             return None
         metadata = dict(reply.response_metadata or {})
         refusal = self._refusal(reply)
+        options = state.get("options")
+        if isinstance(options, dict):
+            session_id = options.get("session_id")
+        else:
+            session_id = getattr(options, "session_id", None)
         logger.warning(
-            "Model returned %s (finish reason: %s); sending %s",
+            "Model returned %s (session: %s, model: %s, finish reason: %s); sending %s",
             "a refusal without text content" if refusal else "an empty reply",
+            session_id,
+            metadata.get("model_name") or metadata.get("model"),
             metadata.get("finish_reason") or metadata.get("stop_reason"),
             "the refusal text" if refusal else "a fallback message",
         )
