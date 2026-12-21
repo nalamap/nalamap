@@ -285,6 +285,8 @@ test.describe("Streaming Chat Interface", () => {
   });
 
   test("should mark a tool as failed when tool_end carries an error", async ({ page }) => {
+    const LONG_ERROR =
+      "ConnectionError: HTTPSConnectionPool(host='nominatim.openstreetmap.org',port=443):Max_retries_exceeded_with_url:/search?…";
     // The backend sends this when a tool raises; the agent continues with the error result.
     await mockSSEStream(page, [
       {
@@ -295,8 +297,8 @@ test.describe("Streaming Chat Interface", () => {
         event: "tool_end",
         data: {
           tool: "geocode_using_nominatim_to_geostate",
-          error: "ConnectionError: Max retries exceeded",
-          output_preview: "ConnectionError: Max retries exceeded",
+          error: LONG_ERROR,
+          output_preview: LONG_ERROR,
           is_state_update: false,
           output_type: "error",
         },
@@ -326,10 +328,14 @@ test.describe("Streaming Chat Interface", () => {
 
     const tool = page.locator(".tool-progress-item").first();
     await expect(tool.locator(".tool-error")).toBeVisible({ timeout: 5000 });
-    await expect(tool.locator(".tool-progress-error")).toHaveText(
-      "ConnectionError: Max retries exceeded",
-    );
+    const message = tool.locator(".tool-progress-error-msg");
+    await expect(message).toHaveText(LONG_ERROR);
+    await expect(message).toHaveAttribute("title", LONG_ERROR);
     await expect(tool.locator(".tool-check")).toHaveCount(0);
+    // A long error wraps inside the row instead of overflowing the panel.
+    const row = await tool.boundingBox();
+    const text = await message.boundingBox();
+    expect(row && text && text.x + text.width <= row.x + row.width + 1).toBe(true);
 
     await expect(page.getByText("Nominatim is unreachable right now.")).toBeVisible({
       timeout: 5000,

@@ -140,6 +140,9 @@
 }
 /* Global Design Parameters and Gradient Scales https://tailwindcss.com, gradients by https://uicolors.app/create, other color documentation: https://tailwindcss.com/docs/color */
 :root {
+  /* Error text and icons; AA on the error row's tint (11px text). */
+  --color-error: var(--danger-700);
+
   /* Base Colors */
   --first-primary: #505160;
   --second-primary: #68829E;
@@ -662,6 +665,7 @@
 /* Dark mode styles - applies when .dark class is on html element */
 .dark {
   color-scheme: dark;
+  --color-error: var(--danger-300);
 }
 
 .dark body {
@@ -1252,6 +1256,7 @@ body {
 
 .tool-progress-content {
   flex: 1;
+  min-width: 0; /* long error text wraps instead of widening the row */
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1272,10 +1277,16 @@ body {
   word-break: break-word;
 }
 
-.tool-progress-error {
+.tool-progress-error-msg {
   font-size: 11px;
   color: var(--color-error);
   line-height: 1.3;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 /* Animations */
@@ -1659,6 +1670,12 @@ body {
   font-size: 10px;
   color: var(--color-error);
   line-height: 1.3;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 /* End of execution plan display */
