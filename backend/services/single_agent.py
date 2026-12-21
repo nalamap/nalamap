@@ -4,7 +4,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from langchain.agents import create_agent
 from langchain.agents.middleware import AgentMiddleware
-from langchain_core.messages import BaseMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
 
@@ -71,6 +71,40 @@ class _ParallelToolCallsMiddleware(AgentMiddleware):
 
     async def awrap_model_call(self, request, handler):
         return await handler(self._override(request))
+
+
+EMPTY_REPLY_MESSAGE = (
+    "I couldn't produce an answer this time. Please try again or rephrase your request."
+)
+
+
+class _EmptyReplyMiddleware(AgentMiddleware):
+    """Replace a model reply that would show the user nothing (#344).
+
+    A reply with no text and no tool calls ends the agent loop. Providers return
+    one after a content filter, an output token limit, reasoning-only output or a
+    malformed tool call, and both chat routes would then send a blank answer.
+    Replacing it in the state, under the same message id, also keeps the empty
+    turn out of the history sent on plan continuations and with the next request.
+    """
+
+    def after_model(self, state, runtime):
+        messages = state.get("messages") or []
+        reply = messages[-1] if messages else None
+        if not isinstance(reply, AIMessage) or reply.tool_calls or reply.text.strip():
+            return None
+        metadata = reply.response_metadata or {}
+        logger.warning(
+            "Model returned an empty reply (finish reason: %s); sending fallback message",
+            metadata.get("finish_reason") or metadata.get("stop_reason"),
+        )
+        fallback = AIMessage(
+            content=EMPTY_REPLY_MESSAGE,
+            id=reply.id,
+            response_metadata=metadata,
+            usage_metadata=reply.usage_metadata,
+        )
+        return {"messages": [fallback]}
 
 
 # Module-level conversation managers (per session)
@@ -476,7 +510,11 @@ async def create_geo_agent(
         tools=tools,
         model=llm,
         system_prompt=system_prompt,
-        middleware=[_ParallelToolCallsMiddleware(parallel_tool_calls), AgentCallLimit()],
+        middleware=[
+            _ParallelToolCallsMiddleware(parallel_tool_calls),
+            AgentCallLimit(),
+            _EmptyReplyMiddleware(),
+        ],
         debug=debug_enabled,
         context_schema=AgentBudget,
         # response_format=GeoData

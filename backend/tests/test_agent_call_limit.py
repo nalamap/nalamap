@@ -1,4 +1,4 @@
-"""Offline endpoint regressions for #334."""
+"""Offline endpoint regressions for #334 (model-call limit) and #344 (empty replies)."""
 
 import asyncio
 import json
@@ -53,6 +53,14 @@ def model(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "dummy")
     monkeypatch.setattr("services.ai.openai.ChatOpenAI", lambda **kwargs: fake)
     return fake
+
+
+def sse_events(text):
+    return [
+        (event.splitlines()[0][7:], json.loads(event.splitlines()[1][6:]))
+        for event in text.split("\n\n")
+        if event.startswith("event: ")
+    ]
 
 
 def payload(planning=False):
@@ -115,11 +123,7 @@ async def test_stream_budget(async_client, model, monkeypatch, finish_on):
         model.fanout = 2
 
     response = await async_client.post("/api/chat/stream", json=payload(planning))
-    events = [
-        (event.splitlines()[0][7:], json.loads(event.splitlines()[1][6:]))
-        for event in response.text.split("\n\n")
-        if event.startswith("event: ")
-    ]
+    events = sse_events(response.text)
     assert model.calls == 25
     assert events[-1] == ("done", {"status": "model_call_limit"})
     assert events[-2][0] == "result"
@@ -259,3 +263,124 @@ async def test_intermediate_results(
     if stopped:
         expected.append(sample_building_layer.id)
     assert [obj["id"] for obj in result["geodata_results"]] == expected
+
+
+class ScriptedModel(BaseChatModel):
+    """Replies from a script, then "Finished"; records every model input."""
+
+    replies: list = []
+    inputs: list = []
+
+    @property
+    def _llm_type(self):
+        return "offline-scripted"
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def _reply(self, messages):
+        self.inputs.append(list(messages))
+        return AIMessage(**(self.replies.pop(0) if self.replies else {"content": "Finished"}))
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        return ChatResult(generations=[ChatGeneration(message=self._reply(messages))])
+
+    def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+        reply = self._reply(messages)
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content=reply.content,
+                tool_calls=reply.tool_calls,
+                invalid_tool_calls=reply.invalid_tool_calls,
+            )
+        )
+
+
+@pytest.fixture
+def scripted(monkeypatch):
+    fake = ScriptedModel()
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy")
+    monkeypatch.setattr("services.ai.openai.ChatOpenAI", lambda **kwargs: fake)
+    return fake
+
+
+TOOL_CALL = {
+    "content": "",
+    "tool_calls": [{"name": "metadata_search", "args": {"query": "rivers"}, "id": "t1"}],
+}
+EMPTY_REPLIES = {
+    "empty": [{"content": ""}],
+    "whitespace": [{"content": " \n"}],
+    "reasoning_only": [{"content": [{"type": "reasoning", "reasoning": "Thinking"}]}],
+    # Streamed "{" would merge into a valid call with {} args, so use args that stay invalid.
+    "invalid_tool_call": [
+        {
+            "content": "",
+            "invalid_tool_calls": [
+                {"name": "metadata_search", "args": "not json", "id": "bad", "error": "Bad JSON"}
+            ],
+        }
+    ],
+    "after_tool_call": [TOOL_CALL, {"content": ""}],
+}
+
+
+def visible_ai_text(messages):
+    """What the frontend shows: AI messages with non-blank string content."""
+    return [
+        m["content"]
+        for m in messages
+        if m["type"] == "ai" and isinstance(m["content"], str) and m["content"].strip()
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("reply", EMPTY_REPLIES)
+async def test_empty_reply_gets_visible_answer(async_client, scripted, reply, streaming):
+    from services.single_agent import EMPTY_REPLY_MESSAGE
+
+    scripted.replies = [dict(r) for r in EMPTY_REPLIES[reply]]
+    if streaming:
+        response = await async_client.post("/api/chat/stream", json=payload())
+        events = sse_events(response.text)
+        assert events[-1] == ("done", {"status": "complete"})
+        assert "error" not in [name for name, _ in events]
+        messages = dict(events)["result"]["messages"]
+    else:
+        response = await async_client.post("/api/chat", json=payload())
+        assert response.status_code == 200
+        messages = response.json()["messages"]
+
+    assert len(scripted.inputs) == len(EMPTY_REPLIES[reply])
+    assert messages[-1]["content"] == EMPTY_REPLY_MESSAGE
+    assert visible_ai_text(messages) == [EMPTY_REPLY_MESSAGE]
+
+
+@pytest.mark.asyncio
+async def test_plan_continuation_after_empty_reply(async_client, scripted, monkeypatch):
+    from services.single_agent import EMPTY_REPLY_MESSAGE
+
+    plan = ExecutionPlan(
+        goal="Find and style rivers",
+        steps=[
+            PlanStep(step_number=i, title=title, description=title, tool_hint=title)
+            for i, title in enumerate(["metadata_search", "style_map_layers"], 1)
+        ],
+    )
+    monkeypatch.setattr("services.planner.create_execution_plan", AsyncMock(return_value=plan))
+    scripted.replies = [{"content": ""}]
+
+    response = await async_client.post("/api/chat/stream", json=payload(planning=True))
+    events = sse_events(response.text)
+    assert events[-1] == ("done", {"status": "complete"})
+    shown = visible_ai_text(dict(events)["result"]["messages"])
+    assert shown[0] == EMPTY_REPLY_MESSAGE
+    assert shown[-1] == "Finished"
+
+    # Providers such as Anthropic reject an empty assistant turn in the history.
+    assert len(scripted.inputs) > 1
+    for model_input in scripted.inputs:
+        for message in model_input:
+            if isinstance(message, AIMessage) and not message.tool_calls:
+                assert message.text.strip()
