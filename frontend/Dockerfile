@@ -53,8 +53,10 @@ ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1 \
     NODE_OPTIONS="--max-old-space-size=512"
 
-# Patch OS packages to their latest fixed version
-RUN apk upgrade --no-cache
+# Patch OS packages to their latest fixed version. The version check fails the
+# build if busybox still has CVE-2026-124747 (#348).
+RUN apk upgrade --no-cache \
+ && apk info -e 'busybox>=1.38.0-r12'
 
 # The standalone server only needs `node`. Remove the base image's bundled
 # npm/npx/corepack (and the tar version it vendors, CVE-2026-59873) —
