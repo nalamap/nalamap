@@ -1,8 +1,10 @@
 
-FROM nginx:alpine
+FROM nginx:alpine AS runtime
 
 # Pick up Alpine's already-published security fixes (e.g. libexpat) on every rebuild
-RUN apk upgrade --no-cache
+# The version check fails the build if busybox still has CVE-2026-124747 (#348).
+RUN apk upgrade --no-cache \
+ && apk info -e 'busybox>=1.37.0-r35'
 
 COPY nginx.conf.envsubst /etc/nginx/nginx.conf.envsubst
 COPY docker-entrypoint.sh /docker-entrypoint.sh

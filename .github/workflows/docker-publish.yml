@@ -39,14 +39,17 @@ jobs:
             context: ./frontend
             dockerfile: ./frontend/Dockerfile
             image: nalamap-frontend
+            upgrade-stage: runner
           - name: backend
             context: ./backend
             dockerfile: ./backend/Dockerfile
             image: nalamap-backend
+            upgrade-stage: runtime
           - name: nginx
             context: ./nginx
             dockerfile: ./nginx/Dockerfile
             image: nalamap-nginx
+            upgrade-stage: runtime
 
     steps:
       - name: Checkout repository
@@ -97,6 +100,9 @@ jobs:
              || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          # The stage that upgrades OS packages is never restored from cache:
+          # a cached upgrade layer keeps already-fixed CVEs in the image (#348).
+          no-cache-filters: ${{ matrix.upgrade-stage }}
           cache-from: |
             type=gha,scope=nalamap-${{ matrix.name }}
           cache-to: |
@@ -113,6 +119,7 @@ jobs:
           platforms: linux/amd64
           push: false
           load: true
+          no-cache-filters: ${{ matrix.upgrade-stage }}
           tags: scan-local/${{ matrix.image }}:${{ github.sha }}
           cache-from: |
             type=gha,scope=nalamap-${{ matrix.name }}

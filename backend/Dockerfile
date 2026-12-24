@@ -59,7 +59,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # ──────────────────────────────────────────────────────────────
 # Stage 3 – RUNTIME: slim image with only runtime libraries
 # ──────────────────────────────────────────────────────────────
-FROM python:3.15-slim
+FROM python:3.15-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
