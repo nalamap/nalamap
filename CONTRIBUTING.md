@@ -40,7 +40,7 @@ Thank you for your interest in contributing to NaLaMap! This guide provides comp
 
 ### Prerequisites
 - **Python 3.11+**
-- **Node.js 22.23.4+ / 24.22.1+ / 26.12.1+ (Node 24 LTS recommended; older patch releases are affected by CVE-2026-111497)**
+- **Node.js 22.24.0+ / 24.24.0+ / 26.15.0+ (Node 24 LTS recommended; older patch releases miss Node security fixes)**
 - **Poetry** (Python dependency management)
 - **Docker & Docker Compose** (optional)
 - **Git**
