@@ -47,7 +47,7 @@ pyjwt = {extras = ["crypto"], version = "^2.10"}
 bcrypt = "^5.1.0"
 authlib = "^1.9"
 pydantic-settings = "^2.16.4"
-rapidfuzz = "^3.14.7"
+rapidfuzz = "^4.0.1"
 azure-identity = "^1.27.1"
 
 [tool.poetry.group.dev.dependencies]
