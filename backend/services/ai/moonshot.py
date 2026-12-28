@@ -72,7 +72,7 @@ def get_available_models() -> list[ModelInfo]:
             context_window=131072,  # 128k
             supports_parallel_tool_calls=True,
             tool_calling_quality="good",
-            reasoning_capability="good",
+            reasoning_capability="intermediate",
         ),
         ModelInfo(
             name="moonshot-v1-32k",
@@ -85,7 +85,7 @@ def get_available_models() -> list[ModelInfo]:
             context_window=32768,
             supports_parallel_tool_calls=True,
             tool_calling_quality="good",
-            reasoning_capability="good",
+            reasoning_capability="intermediate",
         ),
         ModelInfo(
             name="moonshot-v1-8k",
@@ -98,6 +98,6 @@ def get_available_models() -> list[ModelInfo]:
             context_window=8192,
             supports_parallel_tool_calls=True,
             tool_calling_quality="good",
-            reasoning_capability="good",
+            reasoning_capability="intermediate",
         ),
     ]

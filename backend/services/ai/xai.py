@@ -84,6 +84,6 @@ def get_available_models() -> list[ModelInfo]:
             context_window=131072,
             supports_parallel_tool_calls=True,
             tool_calling_quality="good",
-            reasoning_capability="good",
+            reasoning_capability="intermediate",
         ),
     ]
