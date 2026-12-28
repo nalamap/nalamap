@@ -130,4 +130,4 @@ def test_upload_meta_keyless(svc, monkeypatch):
     blob.download_blob.return_value.chunks.return_value = [b"ab", b"c"]
     out = asyncio.run(dm.get_upload_meta("f.json"))
     assert out["storage"] == "azure" and out["size"] == "3"
-    svc.cls.from_connection_string.assert_not_called()
+    _assert_keyless(svc)
