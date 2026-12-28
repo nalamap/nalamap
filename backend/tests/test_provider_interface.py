@@ -57,6 +57,25 @@ class TestProviderAvailability:
             assert azureai.is_available() is False
 
 
+@pytest.mark.parametrize(
+    "provider, env",
+    [
+        ("openai", {"OPENAI_API_KEY": "k"}),
+        ("google", {"GOOGLE_API_KEY": "k"}),
+        ("mistral", {"MISTRAL_API_KEY": "k"}),
+        ("deepseek", {"DEEPSEEK_API_KEY": "k"}),
+        ("anthropic", {"ANTHROPIC_API_KEY": "k"}),
+        ("moonshot", {"MOONSHOT_API_KEY": "k"}),
+        ("xai", {"XAI_API_KEY": "k"}),
+    ],
+)
+def test_configured_provider_is_available_with_models(provider, env):
+    with patch.dict(os.environ, env, clear=True):
+        info = get_all_providers()[provider]
+    assert info.available, info.error_message
+    assert info.models
+
+
 class TestModelListing:
     """Test model listing for each provider."""
 
