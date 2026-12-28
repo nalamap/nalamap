@@ -149,10 +149,12 @@ export interface SettingsState extends SettingsSnapshot {
     system_prompt: string;
     tool_options: Record<string, ToolOption>;
     example_geoserver_backends: ExampleGeoServer[];
-    example_mcp_servers: ExampleMCPServer[];
+    example_mcp_servers?: ExampleMCPServer[];
     preconfigured_geoserver_backends?: ExampleGeoServer[];
     preconfigured_mcp_servers?: ExampleMCPServer[];
     model_options: Record<string, ModelOption[]>;
+    // Defaults from the deployment config; only this field is sent so far
+    model_settings?: { enable_smart_crs?: boolean | null } | null;
     color_settings: ColorSettings;
     session_id: string;
     deployment_config_name?: string | null;
@@ -324,6 +326,11 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       setSystemPrompt(opts.system_prompt);
     }
 
+    const smartCrs = opts.model_settings?.enable_smart_crs;
+    if (typeof smartCrs === "boolean") {
+      get().setEnableSmartCrs(smartCrs);
+    }
+
     if (available_tools.length === 0) {
       const tools = Object.keys(opts.tool_options);
       setAvailableTools(tools);
@@ -344,7 +351,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => ({
       // Combine example and preconfigured MCP servers for the dropdown
       const allMcpExamples = [
         ...(opts.preconfigured_mcp_servers || []),
-        ...opts.example_mcp_servers,
+        ...(opts.example_mcp_servers || []),
       ];
       setAvailableExampleMCPServers(allMcpExamples);
     }

@@ -190,7 +190,11 @@ def api_client_with_deployment_config(tmp_path, monkeypatch):
                 "preload_on_startup": False,
             }
         ],
-        "model_settings": {"model_provider": "openai", "model_name": "gpt-4o-mini"},
+        "model_settings": {
+            "model_provider": "openai",
+            "model_name": "gpt-4o-mini",
+            "enable_smart_crs": False,
+        },
     }
     config_file.write_text(json.dumps(config_data))
 
@@ -486,3 +490,15 @@ def test_options_endpoint_malformed_json_config(tmp_path, monkeypatch):
     assert len(data["tool_options"]) > 0
 
     clear_config_cache()
+
+
+def test_options_send_smart_crs_default_from_deployment_config(api_client_with_deployment_config):
+    data = api_client_with_deployment_config.get("/settings/options").json()
+    assert data["model_settings"] == {"enable_smart_crs": False}
+
+
+def test_options_without_deployment_config_send_no_model_defaults(
+    api_client_without_deployment_config,
+):
+    data = api_client_without_deployment_config.get("/settings/options").json()
+    assert data["model_settings"] is None

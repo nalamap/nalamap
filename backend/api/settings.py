@@ -165,6 +165,12 @@ class ColorSettings(BaseModel):
     corporate_3: ColorScale  # Corporate brand color 3
 
 
+class DeploymentModelDefaults(BaseModel):
+    """Model settings from the deployment config that the UI starts with."""
+
+    enable_smart_crs: Optional[bool] = None
+
+
 class SettingsOptions(BaseModel):
     system_prompt: str
     tool_options: Dict[str, ToolOption]  # per-tool settings
@@ -177,6 +183,7 @@ class SettingsOptions(BaseModel):
     preconfigured_geoserver_backends: List[ExampleGeoServer] = []  # From deployment config
     preconfigured_mcp_servers: List[ExampleMCPServer] = []  # From deployment config
     deployment_config_name: Optional[str] = None  # Name of active deployment config
+    model_settings: Optional[DeploymentModelDefaults] = None  # From deployment config
 
 
 class GeoServerPreloadRequest(BaseModel):
@@ -271,6 +278,12 @@ async def get_settings_options(request: Request, response: Response):
                     password=backend.password,
                 )
             )
+
+    model_defaults = None
+    if deployment_config and deployment_config.model_settings:
+        model_defaults = DeploymentModelDefaults(
+            enable_smart_crs=deployment_config.model_settings.enable_smart_crs
+        )
 
     # Example MCP servers - empty by default
     example_mcp_servers: List[ExampleMCPServer] = []
@@ -554,6 +567,7 @@ async def get_settings_options(request: Request, response: Response):
         preconfigured_geoserver_backends=preconfigured_geoserver_backends,
         preconfigured_mcp_servers=preconfigured_mcp_servers,
         deployment_config_name=deployment_config_name,
+        model_settings=model_defaults,
     )
 
 
