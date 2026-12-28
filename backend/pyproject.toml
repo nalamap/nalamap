@@ -31,7 +31,7 @@ httpx = "*"
 # CVE-2026-63374 (TLS certificate spoofing), caught by the new trivy CI gate
 anyio = ">=4.16.0"
 sqlite-vec = "^0.1.6"
-langchain_google_genai = "^4.6.0"
+langchain_google_genai = "^4.6.1"
 langchain_mistralai = "^1.2.1"
 azure-storage-blob = "*"
 python-multipart = "*"
