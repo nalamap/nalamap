@@ -54,9 +54,8 @@ def session_id_of(state):
     return getattr(options, "session_id", None)
 
 
-def tool_error_text(error, limit: int = ERROR_DETAIL_LIMIT) -> str:
-    """Short description of a tool failure, safe to show the model and the user."""
-    name = type(error).__name__ if isinstance(error, BaseException) else "Error"
+def error_detail(error, limit: int = ERROR_DETAIL_LIMIT) -> str:
+    """An error's own text without credentials and query strings; empty if it has none."""
     try:
         detail = "" if error is None else str(error)[:_SCAN_LIMIT]
     except Exception:  # an exception whose __str__ fails still gets reported
@@ -66,6 +65,13 @@ def tool_error_text(error, limit: int = ERROR_DETAIL_LIMIT) -> str:
     detail = detail.strip()
     if len(detail) > limit:
         detail = detail[: limit - 1] + "…"
+    return detail
+
+
+def tool_error_text(error, limit: int = ERROR_DETAIL_LIMIT) -> str:
+    """Short description of a tool failure, safe to show the model and the user."""
+    name = type(error).__name__ if isinstance(error, BaseException) else "Error"
+    detail = error_detail(error, limit)
     return f"{name}: {detail}" if detail else name
 
 

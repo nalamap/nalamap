@@ -11,6 +11,8 @@ from typing import Any, Dict, List, Optional
 
 from langchain_core.callbacks import BaseCallbackHandler
 
+from services.agent_errors import tool_error_text
+
 logger = logging.getLogger(__name__)
 
 
@@ -185,7 +187,8 @@ class PerformanceCallbackHandler(BaseCallbackHandler):
             error: The error that occurred
             **kwargs: Additional arguments
         """
-        self.metrics["errors"].append({"type": "llm", "error": str(error)})
+        # The metrics are sent to the client, so never store the raw error text.
+        self.metrics["errors"].append({"type": "llm", "error": tool_error_text(error)})
         if self._llm_start_time:
             self._llm_start_time = None
 
@@ -243,7 +246,9 @@ class PerformanceCallbackHandler(BaseCallbackHandler):
             **kwargs: Additional arguments
         """
         tool_name = kwargs.get("name", "unknown")
-        self.metrics["errors"].append({"type": "tool", "tool": tool_name, "error": str(error)})
+        self.metrics["errors"].append(
+            {"type": "tool", "tool": tool_name, "error": tool_error_text(error)}
+        )
 
         # Record failed tool execution
         if tool_name in self.metrics["tool_usage"]:
