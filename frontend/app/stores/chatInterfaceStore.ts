@@ -13,6 +13,7 @@ export type ToolUpdate = {
   is_state_update?: boolean; // True if output is agent state update
   output_type?: string; // Type of output (for display purposes)
   plan_step?: number | null; // Associated plan step number
+  run_id?: string; // One call; several calls can share a tool name
 };
 
 export type PlanStep = {
@@ -78,6 +79,7 @@ export type ChatInterfaceState = {
     output_preview?: string,
     is_state_update?: boolean,
     output_type?: string,
+    run_id?: string,
   ) => void;
   appendStreamingToken: (token: string) => void;
   setStreamingMessage: (message: string) => void;
@@ -147,10 +149,11 @@ export const useChatInterfaceStore = create<ChatInterfaceState>((set, get) => ({
       ],
     })),
 
-  updateToolStatus: (toolName, status, error, output, output_preview, is_state_update, output_type) =>
+  updateToolStatus: (toolName, status, error, output, output_preview, is_state_update, output_type, run_id) =>
     set((state) => ({
       toolUpdates: state.toolUpdates.map((tool) =>
-        tool.name === toolName
+        // Match the call by run_id when both sides have one, else by tool name.
+        (run_id && tool.run_id ? tool.run_id === run_id : tool.name === toolName)
           ? { 
               ...tool, 
               status, 

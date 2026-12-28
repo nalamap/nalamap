@@ -1,9 +1,11 @@
 import asyncio
 import json
 import logging
+import time
 import uuid
 from typing import Any, Dict, List, Optional
 
+from anyio import CancelScope
 from fastapi import APIRouter, HTTPException, Query, Request
 from langchain_core.messages import (
     AIMessage,
@@ -13,11 +15,19 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langgraph.errors import GraphBubbleUp
 
 from models.geodata import GeoDataObject, mock_geodata_objects
 from models.messages.chat_messages import NaLaMapRequest, NaLaMapResponse
 from models.settings_model import SettingsSnapshot
-from models.states import DataState, GeoDataAgentState
+from models.states import DataState, GeoDataAgentState, reduce_geodata_results
+from services.agent_budget import (
+    GRAPH_RECURSION_LIMIT,
+    LIMIT_MESSAGE,
+    MAX_MODEL_CALLS,
+    AgentBudget,
+)
+from services.agent_errors import UI_ERROR_DETAIL_LIMIT, tool_error_text
 
 # Lazy imports for heavy modules (loaded only when chat endpoint is called)
 # from services.multi_agent_orch import multi_agent_executor
@@ -28,7 +38,28 @@ logger = logging.getLogger(__name__)
 
 # Global dict to track cancellation requests by session_id
 _cancellation_flags: Dict[str, bool] = {}
+_cancellation_times: Dict[str, float] = {}
 _cancellation_lock = asyncio.Lock()
+
+# A cancel may arrive before its stream registers (or after it ended); such flags
+# are never cleared by a stream, so they expire and the table is size-bounded.
+CANCELLATION_FLAG_TTL = 300.0  # seconds
+CANCELLATION_FLAG_MAX = 1000
+
+
+def _prune_cancellation_flags(now: Optional[float] = None) -> None:
+    """Drop expired flags and cap the table size. Caller must hold the lock."""
+    now = time.monotonic() if now is None else now
+    for key in [k for k, t in _cancellation_times.items() if now - t > CANCELLATION_FLAG_TTL]:
+        _cancellation_flags.pop(key, None)
+        _cancellation_times.pop(key, None)
+    for key in list(_cancellation_times):
+        if key not in _cancellation_flags:
+            del _cancellation_times[key]
+    while len(_cancellation_flags) > CANCELLATION_FLAG_MAX:
+        oldest = next(iter(_cancellation_flags))
+        _cancellation_flags.pop(oldest, None)
+        _cancellation_times.pop(oldest, None)
 
 
 def make_json_serializable(obj: Any) -> Any:
@@ -386,6 +417,20 @@ async def ask_nalamap_orchestrator(request: NaLaMapRequest):
     return response
 
 
+def _chat_results(output, request, budget):
+    results = output.get("geodata_results", [])
+    if not budget.stopped:
+        return results
+
+    # Intermediate steps use add_to_results=False. Only promote new work,
+    # excluding history supplied by the client and deduplicating final results.
+    prior = {(g.id, g.data_source_id) for g in request.geodata_last_results or []}
+    partial = [
+        g for g in output.get("geodata_last_results") or [] if (g.id, g.data_source_id) not in prior
+    ]
+    return reduce_geodata_results(results, partial)
+
+
 @router.post("/chat", tags=["nalamap"], response_model=NaLaMapResponse)
 async def ask_nalamap_agent(request: NaLaMapRequest, raw_request: Request):
     """Ask a question to the NaLaMap Single Agent, which uses tools to respond
@@ -414,8 +459,12 @@ async def ask_nalamap_agent(request: NaLaMapRequest, raw_request: Request):
         # Start timing agent execution
         metrics.start_timer("agent_execution")
 
+        budget = AgentBudget()
         executor_result: GeoDataAgentState = single_agent.invoke(
-            state, debug=debug_enabled, config={"callbacks": [perf_callback]}
+            state,
+            context=budget,
+            debug=debug_enabled,
+            config={"callbacks": [perf_callback], "recursion_limit": GRAPH_RECURSION_LIMIT},
         )
 
         # End timing agent execution
@@ -423,7 +472,7 @@ async def ask_nalamap_agent(request: NaLaMapRequest, raw_request: Request):
 
         result_messages: List[BaseMessage] = executor_result.get("messages", [])
         results_title: Optional[str] = executor_result.get("results_title", "")
-        geodata_results: List[GeoDataObject] = executor_result.get("geodata_results", [])
+        geodata_results: List[GeoDataObject] = _chat_results(executor_result, request, budget)
         geodata_layers: List[GeoDataObject] = executor_result.get("geodata_layers", [])
 
         result_options: Dict[str, Any] = executor_result.get("options", {})
@@ -545,6 +594,9 @@ async def ask_nalamap_agent(request: NaLaMapRequest, raw_request: Request):
     return response
 
 
+SSE_KEEPALIVE_INTERVAL = 30
+
+
 @router.post("/chat/stream", tags=["nalamap"])
 async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request):
     """
@@ -573,11 +625,10 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
         extract_token_usage_from_messages,
     )
 
-    # Keepalive interval for SSE (seconds) - prevents proxy idle timeouts
-    SSE_KEEPALIVE_INTERVAL = 30
-
     async def event_generator():
         """Generate SSE events from agent execution."""
+        pending = None
+        aiter = None
         stream_id = "unknown"  # Initialize at function scope
         try:
             # Initialize performance tracking
@@ -610,28 +661,26 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
 
             # Plan continuation: if the agent ends with pending steps, re-invoke
             MAX_PLAN_CONTINUATIONS = 3
+            budget = AgentBudget()
             continuation_count = 0
             current_state = state
             final_agent_output = None
 
             while True:  # Outer loop: plan continuation
                 aiter = single_agent.astream_events(
-                    current_state, version="v2", config={"callbacks": [perf_callback]}
+                    current_state,
+                    version="v2",
+                    context=budget,
+                    config={"callbacks": [perf_callback], "recursion_limit": GRAPH_RECURSION_LIMIT},
                 ).__aiter__()
 
                 while True:  # Inner loop: event processing
-                    try:
-                        event = await asyncio.wait_for(
-                            aiter.__anext__(), timeout=SSE_KEEPALIVE_INTERVAL
-                        )
-                    except StopAsyncIteration:
-                        break
-                    except asyncio.TimeoutError:
-                        # Emit SSE comment as keepalive to prevent proxy idle timeout
-                        yield ": keepalive\n\n"
-                        continue
+                    # A quiet tool must survive any number of keepalives. Only a
+                    # completed read can raise a real tool or provider timeout.
+                    if pending is None:
+                        pending = asyncio.ensure_future(anext(aiter, None))
+                    ready, _ = await asyncio.wait({pending}, timeout=SSE_KEEPALIVE_INTERVAL)
 
-                    # Check for cancellation before processing each event
                     if await is_cancelled(stream_id):
                         logger.warning(
                             f"🛑 Cancellation detected for stream: {stream_id} at event loop"
@@ -641,6 +690,15 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                         yield "event: done\n"
                         yield f"data: {json.dumps({'status': 'cancelled'})}\n\n"
                         return
+
+                    if not ready:
+                        yield ": keepalive\n\n"
+                        continue
+
+                    read, pending = pending, None
+                    event = read.result()
+                    if event is None:
+                        break
 
                     event_type = event.get("event")
                     event_name = event.get("name", "")
@@ -705,6 +763,7 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                                 "tool": tool_name,
                                 "input": serializable_input,
                                 "plan_step": matched_step,
+                                "run_id": run_id,
                             }
                         )
                         yield f"data: {data}\n\n"
@@ -734,6 +793,7 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                                 "is_state_update": True,
                                 "output_type": "state",
                                 "plan_step": matched_step,
+                                "run_id": run_id,
                             }
                         else:
                             output_str = str(serializable_output)
@@ -745,11 +805,35 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                                 "is_state_update": False,
                                 "output_type": type(serializable_output).__name__,
                                 "plan_step": matched_step,
+                                "run_id": run_id,
                             }
 
                         yield "event: tool_end\n"
                         data = json.dumps(output_data)
                         yield f"data: {data}\n\n"
+
+                    elif event_type == "on_tool_error" and not isinstance(
+                        event_data.get("error"), GraphBubbleUp
+                    ):
+                        # ToolErrorMiddleware hands the error to the model; here the
+                        # client marks the call failed instead of leaving it running.
+                        # An interrupt only pauses the call, so it is not reported.
+                        run_id = event.get("run_id")
+                        matched_step = None
+                        if execution_plan and run_id:
+                            matched_step = tool_step_map.pop(run_id, None)
+                        error_text = tool_error_text(event_data.get("error"), UI_ERROR_DETAIL_LIMIT)
+                        yield "event: tool_end\n"
+                        error_data = {
+                            "tool": event_name,
+                            "error": error_text,
+                            "output_preview": error_text,
+                            "is_state_update": False,
+                            "output_type": "error",
+                            "plan_step": matched_step,
+                            "run_id": run_id,
+                        }
+                        yield f"data: {json.dumps(error_data)}\n\n"
 
                     # Handle LLM streaming tokens
                     elif event_type == "on_chat_model_stream":
@@ -763,9 +847,21 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                         if event_name in ["LangGraph", "GeoAgent"]:
                             final_agent_output = event_data.get("output", {})
 
+                if not final_agent_output:
+                    raise RuntimeError("The agent stream ended without a result.")
+                if budget.stopped:
+                    break
+
                 # Inner loop ended. Check for plan continuation.
                 if execution_plan and final_agent_output:
                     pending_steps = [s for s in execution_plan.steps if s.status == "pending"]
+                    # A normal answer on the last call is valid, but a pending
+                    # plan must not launch another invocation without budget.
+                    if pending_steps and budget.calls >= MAX_MODEL_CALLS:
+                        budget.stopped = True
+                        logger.warning("No calls left for plan continuation (%d)", budget.calls)
+                        final_agent_output["messages"].append(AIMessage(content=LIMIT_MESSAGE))
+                        break
                     if pending_steps and continuation_count < MAX_PLAN_CONTINUATIONS:
                         continuation_count += 1
 
@@ -819,7 +915,7 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
             if final_agent_output:
                 result_messages = final_agent_output.get("messages", [])
                 results_title = final_agent_output.get("results_title", "")
-                geodata_results = final_agent_output.get("geodata_results", [])
+                geodata_results = _chat_results(final_agent_output, request, budget)
                 geodata_layers = final_agent_output.get("geodata_layers", [])
 
                 # Collect metrics
@@ -859,7 +955,9 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                     if isinstance(msg, HumanMessage):
                         serializable_messages.append({"type": "human", "content": msg.content})
                     elif isinstance(msg, AIMessage):
-                        serializable_messages.append({"type": "ai", "content": msg.content})
+                        # The stream client shows string content only; content blocks
+                        # (thinking, citations, Responses API) would arrive as blank.
+                        serializable_messages.append({"type": "ai", "content": str(msg.text)})
                     elif isinstance(msg, SystemMessage):
                         serializable_messages.append({"type": "system", "content": msg.content})
 
@@ -871,15 +969,18 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
                     for layer in geodata_layers
                 ]
 
-                # Mark any remaining plan steps as complete
+                # Send explicit statuses before the client reconciles the final result.
                 if execution_plan:
                     for step in execution_plan.steps:
                         if step.status in ("pending", "in-progress"):
-                            update_plan_step_status(execution_plan, step.step_number, "complete")
+                            status = "complete"
+                            if budget.stopped:
+                                status = "skipped" if step.status == "pending" else "error"
+                            update_plan_step_status(execution_plan, step.step_number, status)
                             yield "event: plan_step_update\n"
                             step_data = {
                                 "step_number": step.step_number,
-                                "status": "complete",
+                                "status": status,
                             }
                             yield f"data: {json.dumps(step_data)}\n\n"
 
@@ -895,7 +996,8 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
 
             # Send done event
             yield "event: done\n"
-            yield f"data: {json.dumps({'status': 'complete'})}\n\n"
+            status = "model_call_limit" if budget.stopped else "complete"
+            yield f"data: {json.dumps({'status': status})}\n\n"
 
         except openai.InternalServerError as e:
             logger.error(f"OpenAI Internal Server Error during streaming: {e}")
@@ -919,8 +1021,16 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
             yield f"data: {json.dumps({'status': 'error'})}\n\n"
 
         finally:
-            # Always clear cancellation flag when stream ends (use stream_id)
-            await clear_cancellation(stream_id)
+            # A disconnect can cancel the response while an event read is pending.
+            with CancelScope(shield=True):
+                try:
+                    if pending is not None:
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+                    if aiter is not None:
+                        await aiter.aclose()
+                finally:
+                    await clear_cancellation(stream_id)
 
     return StreamingResponse(
         event_generator(),
@@ -974,7 +1084,12 @@ async def cancel_chat_request(session_id: str):
         Status message indicating cancellation was requested
     """
     async with _cancellation_lock:
+        _prune_cancellation_flags()
+        # Set even if the stream has not registered yet (cancel overtook the
+        # stream POST): the stream sees the flag on its first event. Unclaimed
+        # flags expire via the TTL above.
         _cancellation_flags[session_id] = True
+        _cancellation_times[session_id] = time.monotonic()
         logger.info(f"Cancellation requested for stream: {session_id}")
 
     return {"status": "cancellation_requested", "session_id": session_id}
@@ -983,13 +1098,32 @@ async def cancel_chat_request(session_id: str):
 async def is_cancelled(session_id: str) -> bool:
     """Check if cancellation has been requested for a session."""
     async with _cancellation_lock:
-        return _cancellation_flags.get(session_id, False)
+        flag = _cancellation_flags.get(session_id, False)
+        ts = _cancellation_times.get(session_id)
+        if flag and ts is not None and time.monotonic() - ts > CANCELLATION_FLAG_TTL:
+            _cancellation_flags.pop(session_id, None)
+            _cancellation_times.pop(session_id, None)
+            return False
+        return flag
 
 
 async def clear_cancellation(session_id: str):
     """Clear cancellation flag for a session after completion."""
     async with _cancellation_lock:
         _cancellation_flags.pop(session_id, None)
+        _cancellation_times.pop(session_id, None)
+
+
+@router.post("/chat/reset", tags=["nalamap"])
+async def reset_chat_conversation(session_id: str):
+    """Drop server-side conversation state (summary) for a session.
+
+    Called by the Map Assistant reset so old summaries cannot influence later answers.
+    """
+    from services.single_agent import clear_conversation_manager
+
+    cleared = clear_conversation_manager(session_id)
+    return {"status": "reset", "session_id": session_id, "cleared": cleared}
 
 
 @router.get("/metrics/recent", tags=["nalamap"])

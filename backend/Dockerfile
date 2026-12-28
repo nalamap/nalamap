@@ -6,9 +6,9 @@
 # *export* a pinned requirements.txt, then let pip do the heavy
 # lifting in the build stage.
 # ──────────────────────────────────────────────────────────────
-FROM python:3.13-slim AS export
+FROM python:3.15-slim AS export
 
-ENV POETRY_VERSION=2.1.3 \
+ENV POETRY_VERSION=2.5.1 \
     POETRY_HOME=/opt/poetry \
     POETRY_NO_INTERACTION=1
 
@@ -29,7 +29,7 @@ RUN poetry export --only main --without-hashes -f requirements.txt -o requiremen
 # ──────────────────────────────────────────────────────────────
 # Stage 2 – BUILD: pip install into a venv using requirements.txt
 # ──────────────────────────────────────────────────────────────
-FROM python:3.13-slim AS build
+FROM python:3.15-slim AS build
 
 # Install every system library needed to *compile* native wheels:
 #   build-essential  → gcc / g++ / make (contourpy, etc.)
@@ -59,29 +59,30 @@ RUN pip install --no-cache-dir -r requirements.txt
 # ──────────────────────────────────────────────────────────────
 # Stage 3 – RUNTIME: slim image with only runtime libraries
 # ──────────────────────────────────────────────────────────────
-FROM python:3.13-slim
+FROM python:3.15-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONOPTIMIZE=1
 
-# Runtime system libraries only (no compilers):
-#   libpq5           → psycopg runtime
-#   libgeos-dev      → shapely runtime
-#   libgdal*         → pyogrio / GDAL runtime
-# Note: The exact libgdal package name varies by Debian version.
+# No extra system libraries: every native dependency ships its own copy in the
+# manylinux wheels (pyogrio.libs -> GDAL, shapely.libs -> GEOS, pyproj.libs ->
+# PROJ, psycopg-binary -> libpq). The previously installed libgdal/libgeos/
+# libpq5 were never loaded, but dragged in mariadb, poppler, netcdf, hdf5 ...
+# and ~230 OS-level findings. `apt-get upgrade` still patches the base layer.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends \
-      libpq5 \
-      libgeos-dev \
- && apt-get install -y --no-install-recommends libgdal36t64 \
-    || apt-get install -y --no-install-recommends $(apt-cache search --names-only '^libgdal[0-9]' | head -1 | cut -d' ' -f1) \
+ && apt-get upgrade -y \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
 # Copy the pre-built virtualenv from the build stage
 COPY --from=build /app/.venv .venv
+
+# pip is not needed at runtime; its vendored setuptools/urllib3/msgpack carry
+# CVEs that cannot be updated independently of pip.
+RUN python -m pip uninstall -y pip setuptools wheel >/dev/null 2>&1 || true \
+ && rm -rf /usr/local/lib/python3.15/site-packages/pip* /usr/local/lib/python3.15/site-packages/setuptools* /usr/local/lib/python3.15/site-packages/pkg_resources* /app/.venv/lib/python3.15/site-packages/pip* /app/.venv/bin/pip*
 
 # Put the venv's Python on PATH
 ENV PATH="/app/.venv/bin:$PATH"

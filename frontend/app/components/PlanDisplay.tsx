@@ -192,7 +192,7 @@ const PlanStepItem: React.FC<{ step: PlanStep; isLast: boolean; toolUpdates: Too
                           <span className="plan-step-tool-params">{params}</span>
                         )}
                         {tool.error && (
-                          <span className="plan-step-tool-error-msg">
+                          <span className="plan-step-tool-error-msg" title={tool.error}>
                             {tool.error}
                           </span>
                         )}

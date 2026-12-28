@@ -231,7 +231,11 @@ const ToolProgressIndicator: React.FC<ToolProgressIndicatorProps> = ({
                 {formattedParams && (
                   <span className="tool-progress-params">{formattedParams}</span>
                 )}
-                {tool.error && <span className="tool-progress-error">{tool.error}</span>}
+                {tool.error && (
+                  <span className="tool-progress-error-msg" title={tool.error}>
+                    {tool.error}
+                  </span>
+                )}
               </div>
             </div>
           );

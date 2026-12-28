@@ -2,13 +2,16 @@ import logging
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from langchain_core.messages import BaseMessage, SystemMessage
+from langchain.agents import create_agent
+from langchain.agents.middleware import AgentMiddleware
+from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.prebuilt import create_react_agent
 
 from models.settings_model import ModelSettings, ToolConfig
 from models.states import GeoDataAgentState, get_minimal_debug_state
+from services.agent_budget import AgentBudget, AgentCallLimit
+from services.agent_errors import ToolErrorMiddleware, session_id_of
 from services.ai.llm_config import get_llm
 from services.conversation_manager import ConversationManager
 from services.default_agent_settings import (
@@ -32,6 +35,101 @@ from services.tools.styling_tools import (
 from utility.tool_configurator import create_configured_tools
 
 logger = logging.getLogger(__name__)
+
+
+class _ParallelToolCallsMiddleware(AgentMiddleware):
+    """Thread a provider-level ``parallel_tool_calls`` setting through to the
+    model call.
+
+    ``langchain.agents.create_agent`` (langchain>=1.0) no longer accepts a
+    pre-bound model (``model.bind_tools(tools, parallel_tool_calls=...)``) —
+    it binds tools itself. Non-tool provider kwargs go through
+    ``ModelRequest.model_settings`` instead, which is only reachable from
+    middleware. Implements both the sync and async hooks since the agent is
+    invoked both ways (``main.py``'s CLI entrypoint vs. the async SSE
+    streaming path in ``api/nalamap.py``).
+    """
+
+    def __init__(self, parallel_tool_calls: bool):
+        super().__init__()
+        self._parallel_tool_calls = parallel_tool_calls
+
+    def _override(self, request):
+        # OpenAI rejects `parallel_tool_calls` when no tools are bound
+        # (HTTP 400), and the pre-1.x bind_tools(...) path never sent it
+        # without tools — so only set it when the request carries tools.
+        if not request.tools:
+            return request
+        return request.override(
+            model_settings={
+                **(request.model_settings or {}),
+                "parallel_tool_calls": self._parallel_tool_calls,
+            }
+        )
+
+    def wrap_model_call(self, request, handler):
+        return handler(self._override(request))
+
+    async def awrap_model_call(self, request, handler):
+        return await handler(self._override(request))
+
+
+EMPTY_REPLY_MESSAGE = (
+    "I couldn't produce an answer this time. Please try again or rephrase your request."
+)
+
+
+class _EmptyReplyMiddleware(AgentMiddleware):
+    """Replace a model reply that would show the user nothing (#344).
+
+    A reply with no text and no tool calls ends the agent loop. Providers return
+    one after a content filter, an output token limit, reasoning-only output or a
+    malformed tool call, and both chat routes would then send a blank answer.
+    Replacing it in the state, under the same message id, also keeps the empty
+    turn out of the history sent on plan continuations and with the next request.
+    A refusal carries its own text outside the content, so the user gets that.
+    """
+
+    @staticmethod
+    def _blank(text):
+        # The frontend's String.trim() also removes U+FEFF, which str.strip() keeps.
+        return not text.replace("\ufeff", "").strip()
+
+    @classmethod
+    def _refusal(cls, reply):
+        # Chat Completions: additional_kwargs; Responses API: a refusal content block.
+        candidates = [reply.additional_kwargs.get("refusal")]
+        if isinstance(reply.content, list):
+            candidates += [
+                block.get("refusal")
+                for block in reply.content
+                if isinstance(block, dict) and block.get("type") == "refusal"
+            ]
+        return next((c for c in candidates if isinstance(c, str) and not cls._blank(c)), None)
+
+    def after_model(self, state, runtime):
+        messages = state.get("messages") or []
+        reply = messages[-1] if messages else None
+        if not isinstance(reply, AIMessage) or reply.tool_calls or not self._blank(reply.text):
+            return None
+        metadata = dict(reply.response_metadata or {})
+        refusal = self._refusal(reply)
+        logger.warning(
+            "Model returned %s (session: %s, model: %s, finish reason: %s); sending %s",
+            "a refusal without text content" if refusal else "an empty reply",
+            session_id_of(state),
+            metadata.get("model_name") or metadata.get("model"),
+            metadata.get("finish_reason") or metadata.get("stop_reason"),
+            "the refusal text" if refusal else "a fallback message",
+        )
+        fallback = AIMessage(
+            content=refusal or EMPTY_REPLY_MESSAGE,
+            id=reply.id,
+            response_metadata=metadata,
+            usage_metadata=reply.usage_metadata,
+        )
+        return {"messages": [fallback]}
+
 
 # Module-level conversation managers (per session)
 # Format: {session_id: {"manager": ConversationManager, "last_access": timestamp}}
@@ -214,6 +312,17 @@ def _cleanup_expired_sessions():
 
     if expired_sessions:
         logger.info(f"Cleaned up {len(expired_sessions)} expired conversation sessions")
+
+
+def clear_conversation_manager(session_id: str) -> bool:
+    """Drop the conversation manager (and its summary) for a session.
+
+    Returns True if a manager existed and was removed.
+    """
+    removed = conversation_managers.pop(session_id, None) is not None
+    if removed:
+        logger.info(f"Cleared conversation manager for session: {session_id}")
+    return removed
 
 
 def get_conversation_manager(session_id: str, message_window_size: int) -> ConversationManager:
@@ -419,14 +528,20 @@ async def create_geo_agent(
         system_prompt = system_prompt + system_prompt_addendum
         logger.info("Appended execution plan to system prompt")
 
-    agent = create_react_agent(
+    agent = create_agent(
         name="GeoAgent",
         state_schema=GeoDataAgentState,
         tools=tools,
-        model=llm.bind_tools(tools, parallel_tool_calls=parallel_tool_calls),
-        prompt=system_prompt,
+        model=llm,
+        system_prompt=system_prompt,
+        middleware=[
+            _ParallelToolCallsMiddleware(parallel_tool_calls),
+            AgentCallLimit(),
+            _EmptyReplyMiddleware(),
+            ToolErrorMiddleware(),
+        ],
         debug=debug_enabled,
-        # config_schema=GeoData,
+        context_schema=AgentBudget,
         # response_format=GeoData
     )
     return agent, llm

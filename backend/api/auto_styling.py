@@ -2,7 +2,7 @@ import logging
 from typing import Any, Dict, List
 
 from fastapi import APIRouter
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from pydantic import BaseModel
 
 from models.geodata import GeoDataObject
@@ -22,6 +22,14 @@ class AutoStyleResponse(BaseModel):
     success: bool
     message: str
     styled_layers: List[Dict[str, Any]]
+
+
+def _needs_styling(layer: GeoDataObject) -> bool:
+    """A layer without a style, or with the default colours, still needs styling."""
+    style = getattr(layer, "style", None)
+    return style is None or (
+        style.stroke_color in ["#3388f", None] and style.fill_color in ["#3388f", None]
+    )
 
 
 @router.post("/auto-style", response_model=AutoStyleResponse)
@@ -56,18 +64,7 @@ async def auto_style_layers(request: AutoStyleRequest):
             )
 
         # Check if any layers need automatic styling (have default colors or no style)
-        layers_needing_styling = []
-        for layer in geodata_layers:
-            needs_styling = (
-                not hasattr(layer, "style")
-                or layer.style is None
-                or (
-                    layer.style.stroke_color in ["#3388f", None]
-                    and layer.style.fill_color in ["#3388f", None]
-                )
-            )
-            if needs_styling:
-                layers_needing_styling.append(layer)
+        layers_needing_styling = [layer for layer in geodata_layers if _needs_styling(layer)]
 
         if not layers_needing_styling:
             # Convert back to dicts
@@ -109,6 +106,38 @@ async def auto_style_layers(request: AutoStyleRequest):
 
         # Get the updated layers with applied styling
         updated_layers = result.get("geodata_layers", geodata_layers)
+
+        # Tool exceptions reach the agent as error results instead of raising (#346). A run
+        # with a failed tool call counts only if every layer that needed styling got styled,
+        # for example because the model retried the call.
+        failures = [
+            m
+            for m in result.get("messages", [])
+            if isinstance(m, ToolMessage) and m.status == "error"
+        ]
+        if failures:
+            # Layers are keyed by id and data source, as the state reducer keys them.
+            styled = {
+                (layer.id, layer.data_source_id)
+                for layer in updated_layers
+                if not _needs_styling(layer)
+            }
+            unstyled = [
+                layer
+                for layer in layers_needing_styling
+                if (layer.id, layer.data_source_id) not in styled
+            ]
+            if unstyled:
+                logger.warning(
+                    "Automatic styling left %d layer(s) unstyled after a failed tool call: %s",
+                    len(unstyled),
+                    failures[-1].content[:200],
+                )
+                return AutoStyleResponse(
+                    success=False,
+                    message="Error applying automatic styling",
+                    styled_layers=request.layers,
+                )
 
         # Convert back to dicts for the response
         styled_layer_dicts = []
