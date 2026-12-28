@@ -514,6 +514,38 @@ async def test_tool_exception_reaches_the_model(
         assert tool_end["run_id"] and tool_end["run_id"] == tool_start["run_id"]
         assert tool_end["error"].startswith(TOOL_FAILURES[kind].split(".")[-1])
         assert len(tool_end["error"]) <= 150 and "secret-key" not in tool_end["error"]
+        # The metrics of the result event report the failure too, without the credential.
+        [error] = dict(events)["result"]["metrics"]["errors"]
+        assert error["type"] == "tool" and error["error"]
+        assert "secret-key" not in json.dumps(events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["unexpected_error", "api_error", "model_error"])
+async def test_stream_error_event_has_no_credentials(async_client, stream_agent, kind):
+    import httpx
+    import openai
+
+    text = "failed for https://user:hidden-pw@h.example/x?api_key=hidden-key"
+    request = httpx.Request("POST", "https://h.example/x")
+    error = {
+        "unexpected_error": RuntimeError(text),
+        "api_error": openai.APIError(text, request=request, body=None),
+        "model_error": openai.InternalServerError(
+            text, response=httpx.Response(500, request=request), body=None
+        ),
+    }[kind]
+
+    async def fail(*args, **kwargs):
+        yield {"event": "on_tool_start", "name": "slow", "data": {}}
+        raise error
+
+    stream_agent.astream_events = fail
+    response = await async_client.post("/api/chat/stream", json=payload())
+    events = dict(sse_events(response.text))
+    assert events["error"]["error"] == kind
+    assert events["error"]["message"].startswith("failed for https://")
+    assert "hidden" not in response.text
 
 
 @pytest.mark.asyncio

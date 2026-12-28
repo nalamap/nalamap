@@ -27,7 +27,7 @@ from services.agent_budget import (
     MAX_MODEL_CALLS,
     AgentBudget,
 )
-from services.agent_errors import UI_ERROR_DETAIL_LIMIT, tool_error_text
+from services.agent_errors import UI_ERROR_DETAIL_LIMIT, error_detail, tool_error_text
 
 # Lazy imports for heavy modules (loaded only when chat endpoint is called)
 # from services.multi_agent_orch import multi_agent_executor
@@ -1002,21 +1002,22 @@ async def ask_nalamap_agent_stream(request: NaLaMapRequest, raw_request: Request
         except openai.InternalServerError as e:
             logger.error(f"OpenAI Internal Server Error during streaming: {e}")
             yield "event: error\n"
-            yield f"data: {json.dumps({'error': 'model_error', 'message': str(e)})}\n\n"
+            yield f"data: {json.dumps({'error': 'model_error', 'message': error_detail(e)})}\n\n"
             yield "event: done\n"
             yield f"data: {json.dumps({'status': 'error'})}\n\n"
 
         except openai.APIError as e:
             logger.error(f"OpenAI API Error during streaming: {e}")
             yield "event: error\n"
-            yield f"data: {json.dumps({'error': 'api_error', 'message': str(e)})}\n\n"
+            yield f"data: {json.dumps({'error': 'api_error', 'message': error_detail(e)})}\n\n"
             yield "event: done\n"
             yield f"data: {json.dumps({'status': 'error'})}\n\n"
 
         except Exception as e:
             logger.exception(f"Unexpected error during streaming: {e}")
             yield "event: error\n"
-            yield f"data: {json.dumps({'error': 'unexpected_error', 'message': str(e)})}\n\n"
+            error_data = {"error": "unexpected_error", "message": error_detail(e)}
+            yield f"data: {json.dumps(error_data)}\n\n"
             yield "event: done\n"
             yield f"data: {json.dumps({'status': 'error'})}\n\n"
 
