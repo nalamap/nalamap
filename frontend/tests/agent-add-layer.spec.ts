@@ -314,11 +314,10 @@ test.describe("Agent Chat Interface - Add Layer Button", () => {
       timeout: 5000,
     });
 
-    // Verify we have 2 results in the geoDataList (using title field)
-    await expect(
-      page.getByText("Hospitals (Points) near Brazil"),
-    ).toBeVisible();
-    await expect(page.getByText("Hospitals (Areas) near Brazil")).toBeVisible();
+    // Both results are grouped under one heading, with one card per geometry type
+    await expect(page.getByText("Hospital in Brazil", { exact: true })).toBeVisible();
+    await expect(page.getByText("3 features")).toBeVisible();
+    await expect(page.getByText("1 features")).toBeVisible();
 
     // Check initial state - no layers should be in the store yet
     let layerCount = await getLayerCount(page);
