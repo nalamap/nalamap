@@ -41,7 +41,13 @@ geopandas = "*"
 webcolors = "*"
 matplotlib = "^3.10.7"
 httpx-sse = "^0.4.3"
-pyproj = "^3.7.2"
+# One entry per Python range on purpose: 3.7.2 is the last release for Python 3.11, and
+# only 3.8.0+ has wheels for 3.15. When Dependabot re-locks, it pins a single-entry
+# dependency to its first poetry.lock version, which dropped 3.8.0 every time (#360).
+pyproj = [
+    {version = "^3.7.2", python = "<3.13"},
+    {version = "^3.8.0", python = ">=3.13"},
+]
 passlib = {extras = ["bcrypt"], version = "^1.9"}
 pyjwt = {extras = ["crypto"], version = "^2.10"}
 bcrypt = "^5.1.0"
