@@ -180,6 +180,32 @@ NaLaMap requires a PostgreSQL/PostGIS database for user authentication and geosp
 
 > **Note:** If you cannot use Docker, you must install PostgreSQL and PostGIS manually and update `DATABASE_URL` in your `.env` file.
 
+##### Upgrading an existing database volume (PostGIS 3.4 to 3.6)
+
+The database image moved from `postgis/postgis:16-3.4` to `postgis/postgis:16-3.6`. A new installation needs nothing extra. If you already have a database volume, upgrade it once:
+
+1. Stop the backend and back up the database while the old container is still running:
+   ```bash
+   docker-compose stop backend
+   docker-compose exec -T db pg_dumpall -U app > nalamap-db-backup.sql
+   ```
+2. Start the new image:
+   ```bash
+   docker-compose up -d db
+   ```
+3. Rebuild the indexes for the new collation version, then upgrade the PostGIS extensions:
+   ```bash
+   for db in app postgres template1 template_postgis; do
+     docker-compose exec -T db psql -U app -d "$db" -c "REINDEX DATABASE $db;" -c "ALTER DATABASE $db REFRESH COLLATION VERSION;"
+   done
+   for db in app template_postgis; do
+     docker-compose exec -T db psql -U app -d "$db" -c "SELECT postgis_extensions_upgrade();"
+   done
+   ```
+4. Start the application again with `docker-compose up -d`.
+
+Warnings about a collation version mismatch are expected until step 3 is done. To go back to 3.4, restore the backup into an empty volume.
+
 #### 4. Setup Backend (Python/FastAPI)
 ```bash
 # Navigate to backend directory

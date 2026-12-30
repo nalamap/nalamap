@@ -1,5 +1,13 @@
 # Changelog - NaLaMap
 
+## [Unreleased]
+
+### Security
+
+- The bundled database image moved from `postgis/postgis:16-3.4` (Debian 11) to `16-3.6` (Debian 13). An existing database volume needs a one-time upgrade: see "Upgrading an existing database volume" in the README.
+
+---
+
 ## [v0.3.0] - 2026-03-23
 
 All notable changes since v0.2.0-iucn (243 commits, October 2025 – March 2026).
