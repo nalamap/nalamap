@@ -450,6 +450,7 @@ async def test_empty_reply_log_names_the_request(async_client, scripted, caplog)
 NOMINATIM = "geocode_using_nominatim_to_geostate"
 TOOL_FAILURES = {
     "connection_error": "requests.ConnectionError",
+    "http_error": "requests.HTTPError",
     "timeout": "TimeoutError",
 }
 
@@ -467,6 +468,13 @@ def tool_failure(kind):
 
 def fail_nominatim(monkeypatch, kind):
     def get(*args, **kwargs):
+        if kind == "http_error":
+            import requests
+
+            response = requests.Response()
+            response.status_code = 503
+            response.url = "https://nominatim.openstreetmap.org/search?q=Berlin&key=secret-key"
+            return response
         raise tool_failure(kind)
 
     monkeypatch.setattr("services.tools.geocoding.requests.get", get)

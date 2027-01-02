@@ -6,7 +6,7 @@ This directory contains the tools (functions) available to the NaLaMap AI agent.
 
 ### 📍 Geocoding (`geocoding.py`)
 Tools for converting location names to coordinates and finding points of interest.
-- `geocode_using_nominatim_to_geostate`: Search for locations (cities, addresses) using OSM Nominatim.
+- `geocode_using_nominatim_to_geostate`: Search for locations (cities, addresses) using OSM Nominatim. The request uses a 20-second connect and read timeout. The agent receives request failures as tool errors and can try another geocoder.
 - `geocode_using_overpass_to_geostate`: Search for specific features (hospitals, schools, restaurants) within a bounding box using the Overpass API.
 
 ### 🗺️ Geoprocessing (`geoprocess_tools.py`)
