@@ -546,12 +546,20 @@ def geocode_using_nominatim_to_geostate(
             Set to False for intermediate plan steps so only the final
             step's output appears in results.
     """
-    url: str = (
-        f"https://nominatim.openstreetmap.org/search"
-        f"?q={query}&format=json&polygon_geojson={1 if geojson else 0}"
-        f"&addressdetails=0&limit={maxRows}"
+    response = requests.get(
+        "https://nominatim.openstreetmap.org/search",
+        params={
+            "q": query,
+            "format": "json",
+            "polygon_geojson": 1 if geojson else 0,
+            "addressdetails": 0,
+            "limit": maxRows,
+        },
+        headers=headers_nalamap,
+        timeout=20,
     )
-    response = requests.get(url, headers=headers_nalamap)
+    # ToolErrorMiddleware reports request failures to the model, even for non-JSON errors.
+    response.raise_for_status()
     if response.status_code == 200:
         data = response.json()
         if len(data):
@@ -693,7 +701,7 @@ def geocode_using_nominatim_to_geostate(
         else:
             return {"message": "No results found."}
     else:
-        logger.error("Nominatim API error: %s", response.json())
+        logger.error("Unexpected Nominatim status: %s", response.status_code)
         return {"message": "Error querying the Nominatim API."}
 
 

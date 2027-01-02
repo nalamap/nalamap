@@ -2,6 +2,7 @@ import json
 import os
 import sys
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
@@ -13,6 +14,7 @@ from services.tools.geocoding import (  # noqa: E402
     create_geodata_object_from_geojson,
     geocode_using_geonames,
     geocode_using_nominatim,
+    geocode_using_nominatim_to_geostate,
 )
 
 
@@ -207,6 +209,28 @@ class TestGeocodingBasicFunctions:
             call_args = mock_get.call_args[0]
             assert "polygon_kml=1" in call_args[0]
             assert "limit=1" in call_args[0]
+
+    def test_nominatim_geostate_request(self):
+        """Inspect the prepared request without contacting Nominatim."""
+        query = "Café A & B #12"
+        with patch("requests.Session.send") as send:
+            send.return_value.status_code = 200
+            send.return_value.json.return_value = []
+            result = geocode_using_nominatim_to_geostate.func(
+                state={}, tool_call_id="g1", query=query, geojson=False, maxRows=2
+            )
+
+        assert result == {"message": "No results found."}
+        request = send.call_args.args[0]
+        assert send.call_args.kwargs["timeout"] == 20
+        assert request.headers["User-Agent"].startswith("NaLaMap")
+        assert parse_qs(urlsplit(request.url).query) == {
+            "q": [query],
+            "format": ["json"],
+            "polygon_geojson": ["0"],
+            "addressdetails": ["0"],
+            "limit": ["2"],
+        }
 
     def test_geocode_using_nominatim_no_results(self):
         """Test Nominatim with no results"""
