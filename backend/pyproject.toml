@@ -10,10 +10,10 @@ package-mode = false
 
 [tool.poetry.dependencies]
 python = "^3.11"
-fastapi = "^0.168.5"
+fastapi = "^0.170.4"
 uvicorn = {extras = ["standard"], version = "^0.58.0"}
 langchain = "^1.7.1"
-langchain-core = "^1.9.6"
+langchain-core = "^1.9.8"
 langchain_community = "^0.4.2"
 openai = "^3.76.1"
 psycopg = {extras = ["binary","pool"], version = "^3.3.11"}
@@ -29,7 +29,7 @@ owslib = "*"
 httpx = "*"
 # transitive (httpx/starlette/openai) — pinned up explicitly to clear
 # CVE-2026-63374 (TLS certificate spoofing), caught by the new trivy CI gate
-anyio = ">=4.16.0"
+anyio = ">=4.17.0"
 sqlite-vec = "^0.1.6"
 langchain_google_genai = "^4.6.1"
 langchain_mistralai = "^1.2.1"
